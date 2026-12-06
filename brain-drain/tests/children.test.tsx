@@ -432,3 +432,165 @@ test('the no-transcript row leaves after an hour', async ($, on) => {
   const rows = await rowsForUnseenChild($, on, 3600_000, 5_000)
   expect(rows.some(r => r.includes('no transcript'))).toBe(false)
 })
+
+// MC-9199: a linked session the desktop app started from another session. Ids, titles and folders are invented.
+const PARENT_HOST = 'local_0a0a0a0a-1111-2222-3333-444444444444'
+const CHILD_HOST = 'local_0b0b0b0b-5555-6666-7777-888888888888'
+const APP = `${HOME}/Library/Application Support/Claude/claude-code-sessions/acct-0001/org-0001`
+const DESKTOP = { CLAUDE_CODE_ENTRYPOINT: 'claude-desktop' }
+const linked = (extra: Record<string, unknown> = {}) => JSON.stringify({
+  sessionId: CHILD_HOST, cliSessionId: SID, title: 'Some task',
+  spawnedFrom: { sessionId: PARENT_HOST, taskId: 'task_0001', sideSession: true, sharedFolder: true, ...extra },
+})
+const parentApp = JSON.stringify({ sessionId: PARENT_HOST, cliSessionId: PARENT, title: 'Orchestrator' })
+const ownProcess = (host = CHILD_HOST, entrypoint = 'claude-desktop') =>
+  JSON.stringify({ pid: 4242, sessionId: SID, entrypoint, hostSessionId: host, status: 'busy' })
+
+describe('linked desktop sessions, pure', () => {
+  test('the app id comes from this process\'s own record, started by the desktop app', () => {
+    expect(children.hostIdOf(JSON.parse(ownProcess()), SID)).toBe(CHILD_HOST)
+    expect(children.hostIdOf(JSON.parse(ownProcess()), PARENT)).toBeUndefined()
+    expect(children.hostIdOf(JSON.parse(ownProcess(CHILD_HOST, 'cli')), SID)).toBeUndefined()
+    expect(children.hostIdOf(JSON.parse(ownProcess('local_../../x')), SID)).toBeUndefined()
+    expect(children.hostIdOf(undefined, SID)).toBeUndefined()
+  })
+
+  test('the parent is spawnedFrom in the session\'s own app record; a fork the user made is not a child', () => {
+    expect(children.spawnedFromOf(JSON.parse(linked()), CHILD_HOST)).toBe(PARENT_HOST)
+    expect(children.spawnedFromOf(JSON.parse(linked()), PARENT_HOST)).toBeUndefined()
+    expect(children.spawnedFromOf(JSON.parse(linked({ userFork: true, btw: true })), CHILD_HOST)).toBeUndefined()
+    expect(children.spawnedFromOf(JSON.parse(parentApp), PARENT_HOST)).toBeUndefined()
+    expect(children.spawnedFromOf(JSON.parse(linked({ sessionId: CHILD_HOST })), CHILD_HOST)).toBeUndefined()
+  })
+
+  test('the parent\'s transcript id is cliSessionId in its own app record', () => {
+    expect(children.cliSessionOf(JSON.parse(parentApp), PARENT_HOST)).toBe(PARENT)
+    expect(children.cliSessionOf(JSON.parse(parentApp), CHILD_HOST)).toBeUndefined()
+    expect(children.cliSessionOf({ sessionId: PARENT_HOST, cliSessionId: '../x' }, PARENT_HOST)).toBeUndefined()
+  })
+
+  test('a record names its parent by transcript id, or by app id when both carry one', () => {
+    const rec = children.parseRecord({ v: 1, parent: 'old0000-transcript', session: CHILD, startedAt: 0, root: '/a', cwd: '/a', parentHost: PARENT_HOST })!
+    expect(rec.parentHost).toBe(PARENT_HOST)
+    expect(children.namesParent(rec, SID, PARENT_HOST)).toBe(true)
+    expect(children.namesParent(rec, SID, undefined)).toBe(false)
+    expect(children.namesParent(rec, 'old0000-transcript', undefined)).toBe(true)
+    expect(children.parseRecord({ v: 1, parent: PARENT, session: CHILD, startedAt: 0, root: '/a', cwd: '/a', parentHost: 'junk' })!.parentHost).toBeUndefined()
+  })
+})
+
+test('a linked session the desktop app started writes a record naming its parent by both ids', async ($, on) => {
+  const w = world(on, {
+    env: DESKTOP,
+    files: { [`${HOME}/.claude/sessions/4242.json`]: ownProcess(), [`${APP}/${CHILD_HOST}.json`]: linked(), [`${APP}/${PARENT_HOST}.json`]: parentApp },
+  })
+  await start($)
+  const rec = JSON.parse(w.files.get(`${DIR}/${SID}.json`)!)
+  expect(rec).toMatchObject({ v: 1, parent: PARENT, parentHost: PARENT_HOST, session: SID, pid: 4242, root: ROOT })
+  expect(w.reads).toContain(`${APP}/${CHILD_HOST}.json`)
+})
+
+test('a side chat the user forked writes no record', async ($, on) => {
+  const w = world(on, {
+    env: DESKTOP,
+    files: { [`${HOME}/.claude/sessions/4242.json`]: ownProcess(), [`${APP}/${CHILD_HOST}.json`]: linked({ userFork: true, btw: true }), [`${APP}/${PARENT_HOST}.json`]: parentApp },
+  })
+  await start($)
+  expect([...w.files.keys()].some(k => k.startsWith(DIR))).toBe(false)
+})
+
+test('outside the desktop app the app\'s records are not looked at', async ($, on) => {
+  const w = world(on, {
+    files: { [`${HOME}/.claude/sessions/4242.json`]: ownProcess(), [`${APP}/${CHILD_HOST}.json`]: linked(), [`${APP}/${PARENT_HOST}.json`]: parentApp },
+  })
+  await start($)
+  expect([...w.files.keys()].some(k => k.startsWith(DIR))).toBe(false)
+})
+
+test('a linked session whose records are not there at its start writes its record at a later turn', async ($, on) => {
+  on('turn.start', ($2: unknown, e: { turnId: string }) => ({ turnId: e.turnId }))
+  const w = world(on, { env: DESKTOP, files: { [`${APP}/${PARENT_HOST}.json`]: parentApp } })
+  await start($)
+  expect(w.files.has(`${DIR}/${SID}.json`)).toBe(false)
+  w.files.set(`${HOME}/.claude/sessions/4242.json`, ownProcess())
+  w.files.set(`${APP}/${CHILD_HOST}.json`, linked())
+  await $.turn.start({ text: 'go', turnId: 't1' })
+  await settle()
+  expect(JSON.parse(w.files.get(`${DIR}/${SID}.json`)!)).toMatchObject({ parent: PARENT, parentHost: PARENT_HOST })
+})
+
+test('a linked session gives up after a few turns when its records never appear', async ($, on) => {
+  on('turn.start', ($2: unknown, e: { turnId: string }) => ({ turnId: e.turnId }))
+  const w = world(on, { env: DESKTOP, files: { [`${APP}/${PARENT_HOST}.json`]: parentApp } })
+  await start($)
+  for (const t of ['t1', 't2', 't3']) {
+    await $.turn.start({ text: 'go', turnId: t })
+    await settle()
+  }
+  w.files.set(`${HOME}/.claude/sessions/4242.json`, ownProcess())
+  w.files.set(`${APP}/${CHILD_HOST}.json`, linked())
+  await $.turn.start({ text: 'go', turnId: 't4' })
+  await settle()
+  expect(w.files.has(`${DIR}/${SID}.json`)).toBe(false)
+})
+
+test('the orchestrator shows a linked child whose record names its earlier transcript id, idle while it waits', async ($, on) => {
+  const childRoot = ROOT
+  const w = world(on, {
+    env: DESKTOP,
+    context: { tokens: 1000, window: 1000000, percent: 1 },
+    files: {
+      [transcript()]: `${USER}\n`,
+      // This session's own process record: the app id the child names.
+      [`${HOME}/.claude/sessions/4242.json`]: JSON.stringify({ pid: 4242, sessionId: SID, entrypoint: 'claude-desktop', hostSessionId: PARENT_HOST }),
+      [`${DIR}/${CHILD}.json`]: JSON.stringify({ v: 1, parent: 'dead0000-0000-0000-0000-000000000000', parentHost: PARENT_HOST, session: CHILD, pid: 777, startedAt: 0, root: childRoot, cwd: childRoot, interactive: true }),
+      [`${HOME}/.claude/projects/${childRoot.replace(/[^A-Za-z0-9]/g, '-')}/${CHILD}.jsonl`]: `${USER}\n${asst('m1', 30000, 500)}\n`,
+      [`${HOME}/.claude/sessions/777.json`]: JSON.stringify({ pid: 777, sessionId: CHILD, name: 'Some task', nameSource: 'user', status: 'idle' }),
+    },
+  })
+  const t0 = w.clock.now()
+  w.files.set(`${DIR}/${CHILD}.json`, w.files.get(`${DIR}/${CHILD}.json`)!.replace('"startedAt":0', `"startedAt":${t0}`))
+  on('ui.render', ($2: any, e: any) => { const { Text } = $2.ui.resolve(e); return <Text key="engine">engine hint</Text> })
+  await start($)
+  await $.command.run(cmd('agents on'))
+  await w.clock.advance(120_000)
+  await settle()
+  const ui = await $.ui.mount(HINT as never)
+  const rows = await ourRows(ui as never)
+  await ui.unmount()
+  expect(rows.some(r => r.includes('Some task') && r.includes('idle'))).toBe(true)
+})
+
+test('a record naming another orchestrator by both ids is not shown', async ($, on) => {
+  const childRoot = ROOT
+  const w = world(on, {
+    env: DESKTOP,
+    context: { tokens: 1000, window: 1000000, percent: 1 },
+    files: {
+      [transcript()]: `${USER}\n`,
+      [`${HOME}/.claude/sessions/4242.json`]: JSON.stringify({ pid: 4242, sessionId: SID, entrypoint: 'claude-desktop', hostSessionId: PARENT_HOST }),
+      [`${DIR}/${CHILD}.json`]: JSON.stringify({ v: 1, parent: PARENT, parentHost: CHILD_HOST, session: CHILD, pid: 777, startedAt: 0, root: childRoot, cwd: childRoot, interactive: true }),
+      [`${HOME}/.claude/projects/${childRoot.replace(/[^A-Za-z0-9]/g, '-')}/${CHILD}.jsonl`]: `${USER}\n${asst('m1', 30000, 500)}\n`,
+      [`${HOME}/.claude/sessions/777.json`]: JSON.stringify({ pid: 777, sessionId: CHILD, name: 'Some task', nameSource: 'user', status: 'idle' }),
+    },
+  })
+  on('ui.render', ($2: any, e: any) => { const { Text } = $2.ui.resolve(e); return <Text key="engine">engine hint</Text> })
+  await start($)
+  await $.command.run(cmd('agents on'))
+  await w.clock.advance(120_000)
+  await settle()
+  const ui = await $.ui.mount(HINT as never)
+  const rows = await ourRows(ui as never)
+  await ui.unmount()
+  expect(rows.some(r => r.includes('Some task'))).toBe(false)
+})
+
+test('a linked session in a folder under a .legal marker opens none of the app\'s records', async ($, on) => {
+  const w = world(on, {
+    env: DESKTOP,
+    files: { '/work/.legal': '', [`${HOME}/.claude/sessions/4242.json`]: ownProcess(), [`${APP}/${CHILD_HOST}.json`]: linked(), [`${APP}/${PARENT_HOST}.json`]: parentApp },
+  })
+  await start($)
+  expect([...w.files.keys()].some(k => k.startsWith(DIR))).toBe(false)
+  expect(w.reads.some(p => p.startsWith(APP))).toBe(false)
+})

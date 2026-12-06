@@ -87,7 +87,8 @@ test('a subagent turn end reads no transcript', async ($, on) => {
 })
 
 // S4: a cache kept warm by something else must not pass for the 1-hour tier while the transcript says 5 minutes.
-test('the warm-gap upgrade defers to the transcript', async ($, on) => {
+// It pushes the clock through simulated minutes: about 2 s alone, past the kit's 5 s default when the machine is busy.
+test('the warm-gap upgrade defers to the transcript', { timeoutMs: 20_000 }, async ($, on) => {
   const path = transcript()
   const w = world(on, { files: { [path]: '' } })
   let step = { cache_read_input_tokens: 0, cache_creation_input_tokens: 50000 }

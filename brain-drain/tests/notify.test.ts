@@ -1,4 +1,5 @@
 import { expect, test } from 'claude-code/testing'
+import type { TurnStepResult } from 'claude-code'
 import * as core from '../hooks/core.ts'
 import * as notify from '../hooks/notify.ts'
 import { HOME, SID, sessionFile, settle, start, world } from './world.ts'
@@ -20,6 +21,8 @@ const PREFS = { style: 'bars', place: 'below', warnSeconds: 60, sound: false, ag
 const ON = { prefs: { ...PREFS, notify: { on: true, context: [70, 90], fiveHour: [80, 95], week: true, margin: 5, text: {} } } }
 // The block 0.2.1 saved along with any other /drain change, never touched.
 const LEGACY = { prefs: { ...PREFS, notify: { on: false, context: [70, 90], fiveHour: [80, 95], week: true, margin: 5, text: {} } } }
+// A user who set the percentage stages 20, 30, 35 and 50 (the defaults before MC-9297 made them 300k and 340k).
+const PCT = { prefs: { ...PREFS, notify: { context: [20, 30, 35, 50], v: 2 } } }
 const SUMMARY = [{ role: 'user', text: 'the conversation so far', toolUses: [] }] as never
 // Who speaks, and the mark on a level's words (MC-6969).
 const SRC = notify.NOTE_SOURCE.replace(/[.]/g, '\\.')
@@ -32,8 +35,18 @@ async function setup($: any, on: any, o: WorldOptions = {}, interactive = true) 
   const w = world(on, { now: NOW, context: { tokens: 300000, window: 1000000, percent: 30 }, rateLimits: LIMITS(50, 20), store: ON, ...o })
   on('prompt.submit', ($2: unknown, e: { text: string; context?: string[] }) => ({ text: e.text, context: e.context }))
   on('tool.call', () => ({ result: { stdout: 'hi', stderr: '', interrupted: false } }))
+  on('turn.step', async function* ($2: unknown, e: { turnId: string; index: number }): AsyncGenerator<never, TurnStepResult> {
+    return { turnId: e.turnId, index: e.index, answer: 'ok', toolUses: [], stopReason: 'end_turn', usage: { input_tokens: 2, output_tokens: 4, model: 'claude-opus-5-5', cache_read_input_tokens: 9000, cache_creation_input_tokens: 1000 } }
+  })
+  on('session.measure', ($2: unknown, e: { changed: never }) => ({ changed: e.changed }))
   await start($, interactive)
   return w
+}
+
+/** One main-thread model request, as the one that brought the world's rate limits: the mod stamps their time (MC-8962). */
+async function respond($: any, agentId?: string): Promise<void> {
+  const s = $.turn.step({ turnId: 't', index: 0, model: 'claude-opus-5-5', effort: 'high', messageCount: 3, ...(agentId ? { agentId } : {}) })
+  for await (const _ of s) { /* drain */ }
 }
 
 const submit = async ($: any, text = 'go') => ((await $.prompt.submit({ text, wait: false, origin: { kind: 'composer' } })) as { context?: string[] }).context ?? []
@@ -55,6 +68,7 @@ test('a mod hook hands the model text at prompt submit and after a tool call', a
 test('the default note is facts only, one line, in the agreed form', async ($, on) => {
   const record = JSON.stringify({ oauthAccount: { accountUuid: '5a1e0000-0000-0000-0000-000000000009', emailAddress: 'user@example.com' } })
   const w = await setup($, on, { rateLimits: LIMITS(82, 40), files: { [`${HOME}/.claude.json`]: record } })
+  await respond($)
   w.context = { tokens: 712000, window: 1000000, percent: 71 }
   const [note] = await submit($)
   const s = NOW / 1000
@@ -119,8 +133,9 @@ test('subagents never get the note, and do not use up a threshold', async ($, on
   expect(await toolCall($)).toHaveLength(1)
 })
 
-test('on by default at the context stages 20, 30, 35 and 50, each with its words; /drain notify off stops it', async ($, on) => {
-  const w = await setup($, on, { store: {}, context: { tokens: 150000, window: 1000000, percent: 15 } })
+test('the percentage stages 20, 30, 35 and 50 each carry their default words; /drain notify off stops the notice', async ($, on) => {
+  const w = await setup($, on, { store: PCT, context: { tokens: 150000, window: 1000000, percent: 15 } })
+  await respond($)
   // Below every stage, the session's first chance tells the facts alone (MC-8006).
   const opening = await submit($)
   expect(opening).toHaveLength(1)
@@ -152,11 +167,11 @@ test('on by default at the context stages 20, 30, 35 and 50, each with its words
   await $.command.run(CMD('notify off'))
   w.sid = 'ffffffff-0000-0000-0000-000000000000'
   expect(await submit($)).toHaveLength(0)
-  expect((w.store.get('prefs') as { notify: unknown }).notify).toEqual({ on: false, v: 2 })
+  expect((w.store.get('prefs') as { notify: unknown }).notify).toEqual({ context: [20, 30, 35, 50], on: false, v: 2 })
 })
 
 test('after a compaction the first figure is told again, and each stage fires again as it climbs', async ($, on) => {
-  const w = await setup($, on, { store: {} })
+  const w = await setup($, on, { store: PCT })
   w.context = { tokens: 360000, window: 1000000, percent: 36 }
   expect(await submit($)).toHaveLength(1)
   expect(await toolCall($)).toHaveLength(0)
@@ -190,7 +205,7 @@ test('a 0.2.1 block never touched takes the new defaults; a /drain change stores
   expect((w.store.get('prefs') as Record<string, unknown>).notify).toEqual({ fiveHour: [80], v: 2 })
   const shown = ((await $.command.run(CMD('notify'))) as { text: string }).text
   expect(shown).toContain('Self-notice on')
-  expect(shown).toContain('context  20%, 30%, 35%, 50%')
+  expect(shown).toContain('context  300k, 340k')
   expect(shown).toContain('5h       80%')
 })
 
@@ -213,7 +228,7 @@ test('a compaction clears the context stages however the next figure arrives', a
 test('where the guard skips session.compact, the fall in the context figure clears the stages (MC-7602)', async ($, on) => {
   // No session.compact runs here: as on a machine with managed settings, where the
   // built-in guard passes over a user's hooks on that event.
-  const w = await setup($, on, { store: {} })
+  const w = await setup($, on, { store: PCT })
   w.context = { tokens: 720000, window: 1000000, percent: 72 }
   expect(await toolCall($)).toHaveLength(1)
   // Auto-compacted mid-turn; the next figure already reads 33%. The 20 and 30 notes went
@@ -356,14 +371,16 @@ function answering(on: any, answer: string) {
   return asked
 }
 
-test('setting up asks once whether to turn the notice on, offering 20, 30, 35 and 50', async ($, on) => {
-  const asked = answering(on, 'On at 20, 30, 35, 50%')
+test('setting up asks once whether to turn the notice on, offering 300K and 340K', async ($, on) => {
+  const asked = answering(on, 'On at 300K and 340K')
   const w = await setup($, on, { store: LEGACY })
   await settle()
   expect(asked).toHaveLength(1)
-  expect(asked[0]).toContain('[On at 20, 30, 35, 50% | Off]')
+  expect(asked[0]).toContain('[On at 300K and 340K | Off]')
+  expect(asked[0]).toContain('or 20K under the point where the session would compact when that comes first')
+  expect(asked[0]).toContain('e.g. 250k 320k')
   expect((w.store.get('prefs') as { notify: unknown }).notify).toEqual({ on: true, v: 2 })
-  expect(w.toasts.at(-1)).toContain('on at 20, 30, 35 and 50%')
+  expect(w.toasts.at(-1)).toContain('on at 300K and 340K tokens')
   // A new session, a reload: not asked again.
   await start($)
   await settle()
@@ -378,7 +395,7 @@ test('the setup question: Off turns it off; typed levels replace the stages', as
   expect((w.store.get('prefs') as { notify: unknown }).notify).toEqual({ on: false, v: 2 })
   w.context = { tokens: 720000, window: 1000000, percent: 72 }
   expect(await submit($)).toHaveLength(0)
-  expect(notify.levelsFrom('25, 40 and 60%')).toEqual([25, 40, 60])
+  expect(notify.levelsFrom('25, 40 and 60%')).toEqual({ context: [25, 40, 60], contextTokens: [] })
   expect(notify.levelsFrom('sure')).toBeUndefined()
   expect(notify.levelsFrom('25 140')).toBeUndefined()
 })
@@ -412,8 +429,7 @@ test('not asked when BRAIN_DRAIN_NOTIFY is set', async ($, on) => {
 })
 
 test('a stage\'s default words can be replaced or silenced', async ($, on) => {
-  answering(on, 'On at 20, 30, 35, 50%')
-  const w = await setup($, on, { store: {} })
+  const w = await setup($, on, { store: PCT })
   await settle()
   await $.command.run(CMD('notify text context 35 "wrap up"'))
   await $.command.run(CMD('notify text context 20'))
@@ -430,7 +446,7 @@ test('a stray prompt typed into the setup question sets no levels', async ($, on
   await settle()
   expect((w.store.get('prefs') as { notify?: unknown } | undefined)?.notify).toBeUndefined()
   expect(w.toasts.at(-1)).toContain('read no levels')
-  expect(notify.levelsFrom('25 40')).toEqual([25, 40])
+  expect(notify.levelsFrom('25 40')).toEqual({ context: [25, 40], contextTokens: [] })
 })
 
 test('a setup question that cannot be asked says the default stands', async ($, on) => {
@@ -438,7 +454,7 @@ test('a setup question that cannot be asked says the default stands', async ($, 
   const w = await setup($, on, { store: {} })
   await settle()
   expect(w.store.has('notifyAsked')).toBe(true)
-  expect(w.toasts.at(-1)).toContain('on at 20, 30, 35 and 50%')
+  expect(w.toasts.at(-1)).toContain('on at 300K and 340K tokens')
 })
 
 test('a silenced top stage gives way to the next stage\'s words', () => {
@@ -574,6 +590,7 @@ test('when the five-hour window starts again the facts are told, once its new re
   expect(await toolCall($)).toHaveLength(0)
   expect(((await $.command.run(CMD('notify'))) as { text: string }).text).toContain('5-hour window reset at')
   w.rateLimits = [{ kind: 'five_hour', percentUsed: 1, resetsAt: iso(NOW + 60_000 + 5 * 3600_000) }, week]
+  await respond($)
   const [note] = await toolCall($)
   expect(note).toContain('5-hour window 1% used, resets')
   expect(await toolCall($)).toHaveLength(0)
@@ -603,7 +620,7 @@ test('a note on a dropped prompt is not counted as told', async ($, on) => {
 
 // ---------------------------------------------------------------- the shared wording and the labels file (MC-8006)
 
-const local = (y: number, mo: number, d: number, h: number, mi: number) => new Date(y, mo, d, h, mi).getTime() / 1000
+const local = (y: number, mo: number, d: number, h: number, mi: number, sec = 0) => new Date(y, mo, d, h, mi, sec).getTime() / 1000
 
 test('time left from a day on reads in days and hours; under a day as before', () => {
   expect(core.timeLeft(1000 + 23 * 3600 + 59 * 60, 1000)).toBe('in 23 h 59 min')
@@ -623,7 +640,7 @@ test('a reset today names the clock time; a reset on another day, after midnight
 
 test('the note in the agreed wording: "used", the clock time, how long until it, and a date only when not today', () => {
   const f = (now: number, five: number, week: number) =>
-    notify.factsLine({ context: { pct: 5.6, tokens: 56000, window: 1000000 }, fiveHour: { pct: 86, resetsAt: five }, week: { pct: 37, resetsAt: week } }, notify.DEFAULT_NOTIFY, now, 'work@')
+    notify.factsLine({ context: { pct: 5.6, tokens: 56000, window: 1000000 }, fiveHour: { pct: 86, resetsAt: five, atS: now - 30 }, week: { pct: 37, resetsAt: week } }, notify.DEFAULT_NOTIFY, now, 'work@')
   const weekAt = local(2026, 10, 22, 8, 0)
   // Today: a five-hour reset later this evening.
   const evening = local(2026, 10, 16, 20, 0)
@@ -649,7 +666,71 @@ test('the note in the agreed wording: "used", the clock time, how long until it,
     '5-hour window reset at 00:01, no new figure yet',
   )
   // No reset known: the figure alone.
-  expect(notify.factsLine({ fiveHour: { pct: 86 }, week: { pct: 37 } }, notify.DEFAULT_NOTIFY, late)).toContain('5-hour window 86% used · week 37% used')
+  expect(notify.factsLine({ fiveHour: { pct: 86, atS: late }, week: { pct: 37 } }, notify.DEFAULT_NOTIFY, late)).toContain('5-hour window 86% used · week 37% used')
+})
+
+test('a five-hour figure more than two minutes older than the read names its time; one of no known time says it is the session\'s own (MC-8962)', () => {
+  const read = local(2026, 10, 29, 7, 2, 41)
+  const line = (atS?: number) => notify.factsLine({ fiveHour: { pct: 85, resetsAt: local(2026, 10, 29, 9, 0), atS } }, notify.DEFAULT_NOTIFY, read, 'work@')
+  // Fresh: within two minutes of the read, nothing is added.
+  expect(line(read - 119)).toBe('Brain Drain, work@, read 07:02: 5-hour window 85% used, resets 09:00 (in 1 h 58 min)')
+  expect(line(read - 120)).not.toContain('(as of')
+  // Stale: the ticket's own case, the last response at 06:52:37 and the read at 07:02:41.
+  expect(line(local(2026, 10, 29, 6, 52, 37))).toBe('Brain Drain, work@, read 07:02: 5-hour window 85% used (as of 06:52), resets 09:00 (in 1 h 58 min)')
+  expect(line(read - 121)).toContain('5-hour window 85% used (as of 07:00), resets')
+  // From another day: its day and date too.
+  expect(line(local(2026, 10, 28, 23, 10))).toContain('5-hour window 85% used (as of Sat 28 Nov 23:10), resets')
+  // No time known: never read as fresh.
+  expect(line(undefined)).toBe(`Brain Drain, work@, read 07:02: 5-hour window 85% used (${notify.AGE_NOT_KNOWN}), resets 09:00 (in 1 h 58 min)`)
+  expect(notify.AGE_NOT_KNOWN).toBe("this session's own last reading, time not known")
+})
+
+test('the note names the five-hour figure\'s time once the last response is more than two minutes old (MC-8962)', async ($, on) => {
+  const w = await setup($, on)
+  // No response yet in this process: the engine's figure has no known time.
+  const [opening] = await submit($)
+  expect(opening).toContain(`5-hour window 50% used (${notify.AGE_NOT_KNOWN}), resets`)
+  // A response, then a note thirty seconds on: fresh, nothing added.
+  await respond($)
+  const at = NOW / 1000
+  await w.clock.advance(30_000)
+  w.context = { tokens: 720000, window: 1000000, percent: 72 }
+  const [fresh] = await toolCall($)
+  expect(fresh).toMatch(/5-hour window 50% used, resets/)
+  // Ten minutes in one tool call, the session's own figure held: the note says when it is from.
+  await w.clock.advance(10 * 60_000)
+  w.context = { tokens: 920000, window: 1000000, percent: 92 }
+  // Other sessions may have moved the account's window since; the engine still holds its own 50%.
+  const [stale] = await toolCall($)
+  expect(stale).toContain(`5-hour window 50% used (as of ${core.clock(at)}), resets`)
+  expect(((await $.command.run(CMD('notify'))) as { text: string }).text).toContain(`(as of ${core.clock(at)})`)
+  // A subagent's request alone stamps nothing: the time can read older, never fresher.
+  await respond($, 'agent-1')
+  expect(((await $.command.run(CMD('notify'))) as { text: string }).text).toContain(`(as of ${core.clock(at)})`)
+  // The next main-thread response brings the figure up to date.
+  await respond($)
+  expect(((await $.command.run(CMD('notify'))) as { text: string }).text).not.toContain('(as of')
+})
+
+test('a measurement that moved the five-hour figure stamps its time; one that did not leaves it (MC-8962)', async ($, on) => {
+  const w = await setup($, on)
+  const measure = (changed: string[]) => $.session.measure({ context: w.context, rateLimits: w.rateLimits, cost: { usd: 0 }, changed: changed as never })
+  await measure(['cost'])
+  const text = async () => ((await $.command.run(CMD('notify'))) as { text: string }).text
+  expect(await text()).toContain(notify.AGE_NOT_KNOWN)
+  // Named, but the five-hour figure is the one already held (the first measurement after a /clear): no time.
+  await measure(['rateLimits'])
+  expect(await text()).toContain(notify.AGE_NOT_KNOWN)
+  // The week alone moved: no time for the five-hour figure either.
+  w.rateLimits = LIMITS(50, 21)
+  await measure(['rateLimits'])
+  expect(await text()).toContain(notify.AGE_NOT_KNOWN)
+  w.rateLimits = LIMITS(51, 21)
+  await measure(['rateLimits'])
+  expect(await text()).not.toContain(notify.AGE_NOT_KNOWN)
+  expect(await text()).not.toContain('(as of')
+  await w.clock.advance(5 * 60_000)
+  expect(await text()).toContain(`(as of ${core.clock(NOW / 1000)})`)
 })
 
 const LABELS_PATH = `${HOME}/.claude/fuel-gauge-mod/labels.json`
@@ -694,6 +775,18 @@ test('the labels file is read again at most once a minute', async ($, on) => {
   expect(((await $.command.run(CMD('notify'))) as { text: string }).text).toContain('Brain Drain, one@example.com,')
   await w.clock.advance(31_000)
   expect(((await $.command.run(CMD('notify'))) as { text: string }).text).toContain('Brain Drain, one@,')
+})
+
+// MC-9045, the ticket's row: the folder's record names account A, the environment holds a token,
+// no host variables. The note names neither A's email nor its label.
+test('a session on a token from its environment: the note does not name the folder\'s account', async ($, on) => {
+  await setup($, on, {
+    env: { CLAUDE_CODE_OAUTH_TOKEN: 'not-a-real-token' },
+    files: { [`${HOME}/.claude.json`]: ONE, [LABELS_PATH]: JSON.stringify({ [ONE_UUID]: 'one@' }) },
+  })
+  const [note] = await submit($)
+  expect(note).toMatch(new RegExp(HEAD + 'context 30%'))
+  expect(note).not.toContain('one@')
 })
 
 test('a label never overrides a change of login: the note says account not certain', async ($, on) => {

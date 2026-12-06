@@ -21,7 +21,20 @@ export type DrainReading = {
   cacheCreate: number
   outputTokens: number
   costUsd?: number
+  /**
+   * The window this session compacts against (MC-9214): `$.session.usage({ breakdown })`'s
+   * `rawMaxTokens`, the threshold at which auto-compaction runs, and who settled the window.
+   * Absent while unread, when the call fails or carries no breakdown, or with auto-compaction off.
+   */
+  compaction?: DrainCompaction
 }
+
+/**
+ * The window the session compacts against, as the breakdown reports it (MC-9214), and
+ * `pctOverride`: `CLAUDE_AUTOCOMPACT_PCT_OVERRIDE` when set to a share Claude Code takes,
+ * above 0 and at most 100 (MC-9217). The breakdown's `threshold` never carries it.
+ */
+export type DrainCompaction = { window: number; threshold?: number; source: string; pctOverride?: number }
 
 export type DrainPlace = 'below' | 'above'
 
@@ -42,6 +55,12 @@ export type DrainNotify = {
   on: boolean
   /** Context fill thresholds, percent. */
   context: number[]
+  /**
+   * Context thresholds in tokens (MC-9297): `300k` is 300000. Each fires at most 20,000
+   * tokens under where the session compacts. With `context` one setting to the user:
+   * setting either replaces both.
+   */
+  contextTokens: number[]
   /** Five-hour window thresholds, percent. */
   fiveHour: number[]
   /** Weekly utilisation above the pace line: days since the weekly reset / 7 x 100, plus `margin` points. */

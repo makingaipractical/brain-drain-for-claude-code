@@ -15,6 +15,8 @@ export const BRIDGE_SETTINGS = { statusLine: { type: 'command', command: '/h/.cl
 export type World = {
   files: Map<string, string>
   runs: string[][]
+  /** Every path the plugin asked to read. */
+  reads: string[]
   status: (string | undefined)[]
   toasts: string[]
   store: Map<string, unknown>
@@ -33,6 +35,13 @@ export type World = {
   mvGate?: Promise<void>
   /** Every `ui.invalidate` the plugin asked for. */
   invalidates: number
+  /**
+   * What `$.session.usage({ breakdown })` adds as `context.breakdown` (MC-9214); `throw`
+   * makes that call fail. Left out, the call answers with no breakdown. The plain call never carries one.
+   */
+  breakdown?: Record<string, unknown> | 'throw'
+  /** How many calls asked for a breakdown. */
+  breakdownCalls: number
   /**
    * What Claude Code 2.1.300 does on /clear: a new session id, every `$.state`
    * value empty, no session.start. (An in-process /resume keeps `$.state`; a
@@ -61,12 +70,14 @@ export type WorldOptions = {
   legalCheck?: (dirs: string[]) => { exitCode: number; stdout: string } | 'throw'
   /** `$.session.surfaces()` fails, as on a Claude Code that lacks it (MC-8315 item 6). */
   surfacesMissing?: boolean
+  breakdown?: Record<string, unknown> | 'throw'
 }
 
 export function world(on: On, o: WorldOptions = {}): World {
   const w: World = {
     files: new Map(Object.entries({ ...(o.files ?? {}), ...(o.legalCheck ? { [LEGAL_CHECK_PATH]: '#!/bin/sh\n' } : {}) })),
     runs: [],
+    reads: [],
     status: [],
     toasts: [],
     store: new Map(Object.entries(o.store ?? { notifyAsked: 1 })),
@@ -79,6 +90,8 @@ export function world(on: On, o: WorldOptions = {}): World {
     surfaces: ['terminal'],
     tailCap: 4 * 1024 * 1024,
     invalidates: 0,
+    breakdown: o.breakdown,
+    breakdownCalls: 0,
     clear: sid => {
       wiped = true
       setSince.clear()
@@ -110,7 +123,10 @@ export function world(on: On, o: WorldOptions = {}): World {
   })
   on('store.keys', () => ({ value: [...w.store.keys()] }))
   on('settings.read', () => ({ value: w.settings as never }))
-  on('fs.read', ($, e) => (w.files.has(e.path) ? { value: w.files.get(e.path)! } : { deny: `ENOENT ${e.path}` }))
+  on('fs.read', ($, e) => {
+    w.reads.push(e.path)
+    return w.files.has(e.path) ? { value: w.files.get(e.path)! } : { deny: `ENOENT ${e.path}` }
+  })
   on('fs.write', ($, e) => {
     w.files.set(e.path, e.text)
     w.mtimes.set(e.path, w.clock.now())
@@ -179,9 +195,13 @@ export function world(on: On, o: WorldOptions = {}): World {
   on('session.surfaces', () => (o.surfacesMissing ? { deny: 'not in this Claude Code' } : { value: w.surfaces as never }))
   on('session.cwd', () => ({ value: ROOT }))
   on('session.root', () => ({ value: ROOT }))
-  on('session.usage', () => ({
-    value: { startedAt: 0, context: w.context, rateLimits: w.rateLimits, cost: { usd: 0 } },
-  }))
+  on('session.usage', ($, e) => {
+    const asked = (e as { breakdown?: string } | undefined)?.breakdown !== undefined
+    if (asked) w.breakdownCalls++
+    if (asked && w.breakdown === 'throw') return { deny: 'breakdown failed' }
+    const context = asked && w.breakdown ? { ...w.context, breakdown: w.breakdown } : w.context
+    return { value: { startedAt: 0, context: context as never, rateLimits: w.rateLimits, cost: { usd: 0 } } }
+  })
   on('session.start', ($, e) => ({ cwd: e.cwd }))
   on('command.register', ($, e) => ({ value: { command: e.name } }))
   on('ui.status', ($, e) => {

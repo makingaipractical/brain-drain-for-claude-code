@@ -3,6 +3,103 @@
 What changed in each version of Brain Drain for Claude Code, the mod. Update with
 `claude plugin update brain-drain@brain-drain`, then `/reload-plugins`.
 
+## 0.4.2 — 2026-12-06
+
+- **A context level can be a token count.** A percentage level counts against the window the
+  session is measured against, so under a 400K compaction window a 50% "close now" came at 200K on a
+  1M model, while another session waited for 500K. `/drain notify context 300k 340k` sets levels in
+  tokens instead, the same in every session. Each fires at its level, or 20K under the point where
+  the session really compacts when that comes first; while that point is not known it stands as
+  written. Percentages and token levels are one list: `/drain notify
+  context`, the setup answer and `BRAIN_DRAIN_NOTIFY`'s `"context"` (which now takes strings such as
+  `"300k"`) each replace both kinds. Words go by `context:300k`; two wait by default, the wind-down
+  words at 300k and the close-now words at 340k, and any other token level brings the facts alone
+  until given words.
+
+- **The default context levels are now 300K and 340K tokens, in place of 20, 30, 35 and 50%.** At
+  300K the note says to wind down, at 340K to close. The setup question offers them, and a session
+  with no levels of its own uses them. Levels you set yourself, percentages included, stay as you
+  set them, and `/drain notify context off` stays off. In a session that compacts at 320K or less
+  both levels fire together, 20K before the compaction, with the close words: a session on a 200K
+  model gets that one note, where 0.4.1 gave four (at 20, 30, 35 and 50%). One that compacts between
+  320K and 360K gets the close words 20K before the compaction. Where Claude Code gives no
+  compaction point (auto-compaction off), the levels stand as written, so on a window under 300K the
+  defaults never fire.
+
+- **The mod sets itself up once, even when Claude Code starts it twice.** Since Claude Code 2.1.334
+  a plugin that finishes loading after its session started can hear that start twice. Setting up
+  again on the second would start a second one-second clock, register `/drain` again and start the
+  session's reading afresh, leaving the gauge blank until the next reply. Brain Drain now sets up
+  once per load.
+
+- **The levels skill no longer tells Claude to do less when the week runs fast.** It used to say
+  "with the week above its pace line, prefer the smaller way to the same result", and sessions read
+  that as permission to cut their work. The week and its pace line are now given as facts: Claude
+  follows the project's own rule on them, and with none plans the work the task needs.
+
+- **A session started with `CLAUDE_AUTOCOMPACT_PCT_OVERRIDE` is measured against the point where
+  it really compacts.** Claude Code's breakdown reports its threshold without the override, so a
+  1M session set to compact at 50% read `967,000` while it compacted at 490,000. Brain Drain now
+  reads the variable itself and works out the point as Claude Code 2.1.334 does: the share of the
+  window less the reply's reserve (at most 20,000 tokens), never past the usual threshold. The
+  band shows and colours by that share: `🧠 61% of 490k · 30% of 1M`. The session file keeps every
+  field it had and adds `compaction_point`, `compaction_point_used_percentage` and, when the
+  variable is set, `autocompact_pct_override`. Sessions without the override measure as before. The
+  note to Claude keeps counting against the compaction window.
+
+- **When a session compacts before its model's window is full, the gauge measures against the
+  compaction window.** Claude Code can compact a session against a window smaller than its model's
+  (on 2 December 2026, 400K for a 1M model in a desktop app session, set by an experiment). Brain Drain now
+  reads it from Claude Code (`$.session.usage({ breakdown: 'summary' })`, at each session start and otherwise once a minute at most)
+  and, when it is smaller, shows the share of it first and colours by it:
+  `🧠 48% of 400k · 19% of 1M`. So yellow and red come before a compaction, not after it. When the
+  two windows are the same, nothing changes. The session file keeps `used_percentage` as tokens
+  over the model's window and adds `compaction_window_size`, `compaction_threshold`,
+  `compaction_window_source` and `compaction_used_percentage`. The note to Claude counts its context
+  levels against the same window and says so: `context 48% of the 400k compaction window (191k;
+  19% of the model's 1M)`.
+
+- **The context figure names the window it is a share of: `🧠 19% of 1M`.** The Claude desktop
+  app's Context panel measures the same tokens against a smaller compaction window (it read
+  `48% used, 191.3K / 400K` beside Brain Drain's bare `19%`), so the bare figure looked wrong.
+  The default style, `bars`, `gauge` (`81% left of 1M`) and `line` carry the label; when the
+  terminal is narrow it goes after the model and the 5-hour reset time. `compact` stays bare. The
+  figure itself and the session file are unchanged.
+
+- **Linked sessions in the Claude desktop app show under the session that started them.** The
+  app's `start_session` starts a session of its own. Such sessions wrote no record naming their
+  parent (seen on 2 December 2026, six of them), so the parent showed no row for them. A session the app started now
+  finds its parent in the app's own records and announces itself like any started session, naming
+  the parent by its transcript id and by the app's id, which survives the parent's `/clear` and
+  restarts. A side chat you forked is not counted. This was checked against the app's own records; a drawn
+  row has not yet been seen live, and if the records differ, no row shows. A started session
+  waiting at its prompt now reads `idle` instead of `running`.
+
+- **A session given its own credential no longer takes another account's name.** A session
+  started with a token or key in its environment (`CLAUDE_CODE_OAUTH_TOKEN`,
+  `CLAUDE_CODE_OAUTH_TOKEN_FILE_DESCRIPTOR`, `ANTHROPIC_API_KEY` or `ANTHROPIC_AUTH_TOKEN`) was named
+  after the account in its configuration folder's `.claude.json`, which is the folder's own
+  login and can be another account than the one the credential belongs to. With such a credential
+  and neither `CLAUDE_CODE_ACCOUNT_UUID` nor `CLAUDE_CODE_USER_EMAIL` set, the note now reads
+  `account not certain` and the session file names no account, with `account_source: credential`
+  saying why. A host that sets either variable
+  still names the account. Only whether a credential is set is checked; its value is never written into a file or a note.
+- **A session started from a token session's shell no longer takes its parent's account name.**
+  Claude Code keeps the token from the shells it starts, but the account variables pass on, so a
+  `claude` started there runs on its folder's own login while the variables name the parent's
+  account. When the launch was marked as one on a token (`BRAIN_DRAIN_TOKEN_LAUNCH=1`, a new mark)
+  and no credential is in the environment, the note reads `account not certain` and the session
+  file names no account, with `account_source: inherited`.
+
+- **The 5-hour figure in the note to Claude says how old it is.** The figure is the one Claude
+  Code's last response to this session carried. While the session waits, for example on a
+  ten-minute command, other sessions on the same account go on using the window, and the line
+  said only when it was read, so an old figure passed for the account's standing now.
+  When that response is more than two minutes older than the read, the line now names its time,
+  `5-hour window 85% used (as of 06:52)`; when the time is not known, it says
+  `(this session's own last reading, time not known)`. The `levels` skill explains both, and no
+  longer says the session file's `timestamp` is the age of its figures.
+
 ## 0.4.1 — 2026-11-23
 
 - **A started session under another configuration folder no longer reads done while it runs.**

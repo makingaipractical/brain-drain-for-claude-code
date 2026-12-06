@@ -44,6 +44,32 @@ test('the host\'s variables win over the record; a part they leave out comes onl
   expect(core.sessionAccount(undefined, undefined, undefined)).toBeUndefined()
 })
 
+test('with a credential in the environment the record names no account; the host\'s variables still do (MC-9045)', () => {
+  const rec = JSON.parse(record(PERSONAL))
+  expect(core.sessionAccount(undefined, undefined, rec, true)).toEqual({ source: 'credential' })
+  expect(core.sessionAccount(undefined, ' ', rec, true)).toEqual({ source: 'credential' })
+  expect(core.accountLabel({ source: 'credential' }, core.labelsFrom({ [PERSONAL.accountUuid]: 'personal@' }))).toBe('account not certain')
+  expect(core.accountFields({ source: 'credential' })).toEqual({ account_uuid: null, account_email: null, account_source: 'credential' })
+  expect(core.accountChanged({ source: 'credential' }, { uuid: 'b', source: 'folder' })).toBe(false)
+  expect(core.sessionAccount(undefined, AGENTS.emailAddress, rec, true)).toEqual({ uuid: undefined, email: AGENTS.emailAddress, source: 'session' })
+  expect(core.sessionAccount(AGENTS.accountUuid, AGENTS.emailAddress, rec, true)).toEqual({ uuid: AGENTS.accountUuid, email: AGENTS.emailAddress, source: 'session' })
+  expect(core.sessionAccount(undefined, undefined, rec, false)).toEqual({ uuid: PERSONAL.accountUuid, email: PERSONAL.emailAddress, source: 'folder' })
+})
+
+test('a token launch\'s mark with host variables and no credential: they were inherited, so no account is named (MC-9059)', () => {
+  const rec = JSON.parse(record(PERSONAL))
+  expect(core.sessionAccount(AGENTS.accountUuid, AGENTS.emailAddress, rec, false, true)).toEqual({ source: 'inherited' })
+  expect(core.sessionAccount(undefined, AGENTS.emailAddress, rec, false, true)).toEqual({ source: 'inherited' })
+  // The token sitting itself: the mark, the variables and its credential.
+  expect(core.sessionAccount(AGENTS.accountUuid, AGENTS.emailAddress, rec, true, true)).toEqual({ uuid: AGENTS.accountUuid, email: AGENTS.emailAddress, source: 'session' })
+  // The mark with no host variables changes nothing: the record or the credential decides.
+  expect(core.sessionAccount(undefined, undefined, rec, false, true)).toEqual({ uuid: PERSONAL.accountUuid, email: PERSONAL.emailAddress, source: 'folder' })
+  expect(core.sessionAccount(undefined, undefined, rec, true, true)).toEqual({ source: 'credential' })
+  expect(core.accountLabel({ source: 'inherited' }, core.labelsFrom({ [AGENTS.accountUuid]: 'agents@' }))).toBe('account not certain')
+  expect(core.accountFields({ source: 'inherited' })).toEqual({ account_uuid: null, account_email: null, account_source: 'inherited' })
+  expect(core.accountChanged({ source: 'inherited' }, { uuid: 'b', source: 'folder' })).toBe(false)
+})
+
 test('only a record naming another account counts as a change', () => {
   const first: core.Account = { uuid: 'a', email: 'a@x', source: 'folder' }
   expect(core.accountChanged(first, { uuid: 'a', email: 'a@x', source: 'folder' })).toBe(false)
@@ -84,6 +110,82 @@ test('a desktop session names the account its host handed it, though the record 
   await w.clock.advance(120_000)
   await step($)
   expect(sessionFile(w, PRIMARY)).toMatchObject({ account_email: PERSONAL.emailAddress, account_source: 'session' })
+})
+
+// MC-9045: a session on a token from its environment, in a folder whose record names another account.
+test('a session on a token from its environment names no account, though its folder\'s record names one', async ($, on) => {
+  const w = host(on, {
+    env: { CLAUDE_CONFIG_DIR: '/h/.claude-work', CLAUDE_CODE_OAUTH_TOKEN: 'not-a-real-token' },
+    files: { '/h/.claude-work/.claude.json': record(PERSONAL) },
+  })
+  await start($)
+  expect(sessionFile(w, PRIMARY)).toMatchObject({ account_uuid: null, account_email: null, account_source: 'credential', writer: 'mod' })
+  // A minute later: still none, and the token's value is in no file.
+  await w.clock.advance(61_000)
+  await step($)
+  expect(sessionFile(w, PRIMARY)).toMatchObject({ account_uuid: null, account_email: null, account_source: 'credential' })
+  for (const text of w.files.values()) expect(text).not.toContain('not-a-real-token')
+})
+
+test('a token variable that holds only spaces is no credential: the record names the account', async ($, on) => {
+  const w = host(on, { env: { CLAUDE_CODE_OAUTH_TOKEN: '  ' }, files: { [`${HOME}/.claude.json`]: record(AGENTS) } })
+  await start($)
+  expect(sessionFile(w, PRIMARY)).toMatchObject({ account_email: AGENTS.emailAddress, account_source: 'folder' })
+})
+
+for (const name of ['CLAUDE_CODE_OAUTH_TOKEN_FILE_DESCRIPTOR', 'ANTHROPIC_API_KEY', 'ANTHROPIC_AUTH_TOKEN']) {
+  test(`${name} in the environment: the record names no account`, async ($, on) => {
+    const w = host(on, { env: { [name]: 'x' }, files: { [`${HOME}/.claude.json`]: record(AGENTS) } })
+    await start($)
+    expect(sessionFile(w, PRIMARY)).toMatchObject({ account_uuid: null, account_email: null, account_source: 'credential' })
+  })
+}
+
+test('a session on a token whose host names the account by email names that account', async ($, on) => {
+  const w = host(on, {
+    env: { CLAUDE_CONFIG_DIR: '/h/.claude-work', CLAUDE_CODE_OAUTH_TOKEN: 'not-a-real-token', CLAUDE_CODE_USER_EMAIL: AGENTS.emailAddress },
+    files: { '/h/.claude-work/.claude.json': record(PERSONAL) },
+  })
+  await start($)
+  expect(sessionFile(w, PRIMARY)).toMatchObject({ account_uuid: null, account_email: AGENTS.emailAddress, account_source: 'session' })
+})
+
+// MC-9059: a raw claude started from a token-launched session's shell. The
+// token stays behind; the account variables and the launch mark pass on.
+test('a session that inherited a token sitting\'s account variables but not its token names no account', async ($, on) => {
+  const w = host(on, {
+    env: {
+      CLAUDE_CONFIG_DIR: '/h/.claude-work', BRAIN_DRAIN_TOKEN_LAUNCH: '1',
+      CLAUDE_CODE_ACCOUNT_UUID: AGENTS.accountUuid, CLAUDE_CODE_USER_EMAIL: AGENTS.emailAddress,
+    },
+    files: { '/h/.claude-work/.claude.json': record(PERSONAL) },
+  })
+  await start($)
+  expect(sessionFile(w, PRIMARY)).toMatchObject({ account_uuid: null, account_email: null, account_source: 'inherited', writer: 'mod' })
+  await w.clock.advance(61_000)
+  await step($)
+  expect(sessionFile(w, PRIMARY)).toMatchObject({ account_uuid: null, account_email: null, account_source: 'inherited' })
+})
+
+test('the token sitting itself, marked and carrying its token, is named from its host variables', async ($, on) => {
+  const w = host(on, {
+    env: {
+      CLAUDE_CONFIG_DIR: '/h/.claude-work', BRAIN_DRAIN_TOKEN_LAUNCH: '1', CLAUDE_CODE_OAUTH_TOKEN: 'not-a-real-token',
+      CLAUDE_CODE_ACCOUNT_UUID: AGENTS.accountUuid, CLAUDE_CODE_USER_EMAIL: AGENTS.emailAddress,
+    },
+    files: { '/h/.claude-work/.claude.json': record(PERSONAL) },
+  })
+  await start($)
+  expect(sessionFile(w, PRIMARY)).toMatchObject({ account_uuid: AGENTS.accountUuid, account_email: AGENTS.emailAddress, account_source: 'session' })
+})
+
+test('a mark other than 1 does not set the host variables aside', async ($, on) => {
+  const w = host(on, {
+    env: { BRAIN_DRAIN_TOKEN_LAUNCH: '0', CLAUDE_CODE_ACCOUNT_UUID: AGENTS.accountUuid, CLAUDE_CODE_USER_EMAIL: AGENTS.emailAddress },
+    files: { [`${HOME}/.claude.json`]: record(PERSONAL) },
+  })
+  await start($)
+  expect(sessionFile(w, PRIMARY)).toMatchObject({ account_uuid: AGENTS.accountUuid, account_source: 'session' })
 })
 
 test('with no record and no variables the file says the account is not known, and is still written', async ($, on) => {

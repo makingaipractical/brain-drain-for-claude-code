@@ -167,22 +167,51 @@ async function headlessDir($: $, home: string | undefined): Promise<string | und
 // whole process. The folder's record is read again at most once a minute (it is
 // a large file, rewritten often): a first account not yet found is taken from
 // it, and once it names another account the file names none for good
-// (core.accountChanged).
+// (core.accountChanged). A session on a credential from its environment is
+// never named from the record, so it is not read again (MC-9045); nor is one
+// whose host variables it inherited from a token session's shell (MC-9059).
 const ACCOUNT_RECHECK_MS = 60_000
 let accountRead = false
 let firstAccount: core.Account | undefined
 let accountGone = false
 let accountCheckedMs = 0
 
+// Whether a variable holds anything. Only that is kept: a credential's value is
+// never stored, logged or passed on. A read the engine refuses counts as unset.
+const isSet = (v: string | undefined): boolean => typeof v === 'string' && v.trim() !== ''
+
+/**
+ * Whether the session's environment holds a credential of its own (MC-9045).
+ * Each name is read in its own call with the name written out, because the
+ * engine lets a module read only the names its source spells.
+ */
+async function credentialInEnv($: $): Promise<boolean> {
+  const quiet = (p: Promise<string | undefined>) => p.then(isSet, () => false)
+  return (await quiet($.env.get('CLAUDE_CODE_OAUTH_TOKEN')))
+    || (await quiet($.env.get('CLAUDE_CODE_OAUTH_TOKEN_FILE_DESCRIPTOR')))
+    || (await quiet($.env.get('ANTHROPIC_API_KEY')))
+    || (await quiet($.env.get('ANTHROPIC_AUTH_TOKEN')))
+}
+
+/**
+ * Whether a launcher marked this process's launch as one on a token (MC-9059).
+ * The mark is no secret: `BRAIN_DRAIN_TOKEN_LAUNCH=1`.
+ */
+async function tokenLaunchMark($: $): Promise<boolean> {
+  return $.env.get('BRAIN_DRAIN_TOKEN_LAUNCH').then(v => v?.trim() === '1', () => false)
+}
+
 async function readAccount($: $, home: string | undefined): Promise<core.Account | undefined> {
   const envUuid = await $.env.get('CLAUDE_CODE_ACCOUNT_UUID')
   const envEmail = await $.env.get('CLAUDE_CODE_USER_EMAIL')
+  const credential = await credentialInEnv($)
+  const mark = await tokenLaunchMark($)
   const configDir = (await $.env.get('CLAUDE_CONFIG_DIR'))?.replace(/\/+$/, '')
   const recordPath = configDir ? `${configDir}/.claude.json` : home ? `${home}/.claude.json` : undefined
   // Both variables set: the host's word is whole, and the record is not read.
   const whole = !!envUuid?.trim() && !!envEmail?.trim()
   const record = whole || !recordPath ? undefined : await readJson($, recordPath)
-  return core.sessionAccount(envUuid, envEmail, record)
+  return core.sessionAccount(envUuid, envEmail, record, credential, mark)
 }
 
 /** The account this session's figures belong to; undefined when none was found, `changed` after a change of login. */
@@ -194,7 +223,7 @@ async function currentAccount($: $): Promise<core.Account | 'changed' | undefine
     accountGone = false
     accountCheckedMs = nowMs
     firstAccount = await readAccount($, home)
-  } else if (!accountGone && firstAccount?.source !== 'session' && nowMs - accountCheckedMs >= ACCOUNT_RECHECK_MS) {
+  } else if (!accountGone && (firstAccount === undefined || firstAccount.source === 'folder') && nowMs - accountCheckedMs >= ACCOUNT_RECHECK_MS) {
     accountCheckedMs = nowMs
     const now = await readAccount($, home)
     if (!firstAccount) firstAccount = now
@@ -224,7 +253,8 @@ async function noteAccount($: $): Promise<string> {
 }
 
 /**
- * session.start fires once per process, never on /clear or /resume. Claude
+ * session.start fires once per process (twice in Claude Code 2.1.334 when the
+ * plugin loads late; setup() runs only for the first), never on /clear or /resume. Claude
  * Code 2.1.300 empties `$.state` on /clear, and `ensureSeeded` builds it again.
  * It keeps `$.state` on a /resume in the same process, and so may another host
  * on /clear; that lands here: when the id changes the reading starts again,
@@ -260,6 +290,7 @@ async function syncSession($: $): Promise<void> {
   const usage = await $.session.usage()
   const next = { ...(own ?? core.freshSession(prev)), rateLimits: core.limitsFrom(usage.rateLimits), costUsd: usage.cost?.usd }
   await update($, reading, () => applyContext(next, usage.context))
+  compactionReadMs = undefined
 }
 
 // ---------------------------------------------------------------- the bridge handover
@@ -561,7 +592,7 @@ async function refreshAgents($: $): Promise<void> {
 
 // ---------------------------------------------------------------- Claude Code processes this session started
 
-type ChildTracked = Tracked & { rec: children.ChildRecord; transcript?: string; name?: string; endedMs?: number }
+type ChildTracked = Tracked & { rec: children.ChildRecord; transcript?: string; name?: string; endedMs?: number; idle?: boolean }
 let childTracked = new Map<string, ChildTracked>()
 /** Records that name another session, or sit in a legal folder: not read again this session. */
 let childIgnored = new Set<string>()
@@ -601,39 +632,144 @@ async function isLegal($: $, dirs: string[], home: string | undefined): Promise<
   }
 }
 
+/** This Claude Code process's id, asked once: the shell's parent is this process; CLAUDE_PID would name the parent's. */
+let ownPidAsked = false
+let ownPidValue: number | undefined
+async function ownPid($: $): Promise<number | undefined> {
+  if (ownPidAsked) return ownPidValue
+  ownPidAsked = true
+  try {
+    const r = await $.process.run(['sh', '-c', 'echo $PPID'], { timeoutMs: 5000 })
+    const n = Number(r.stdout.trim())
+    if (r.exitCode === 0 && Number.isInteger(n) && n > 1) ownPidValue = n
+  } catch {
+    // no pid: the parent falls back to the transcript's last write
+  }
+  return ownPidValue
+}
+
+/**
+ * The desktop app's id for this session, from Claude Code's record of this
+ * process. Undefined outside the desktop app, and while that record does not
+ * yet name it.
+ */
+let hostKnownFor: string | undefined
+let hostKnown: string | undefined
+async function ownHostId($: $, home: string, own: string): Promise<string | undefined> {
+  if (hostKnownFor === own) return hostKnown
+  if ((await $.env.get('CLAUDE_CODE_ENTRYPOINT')) !== 'claude-desktop') return undefined
+  const pid = await ownPid($)
+  if (pid === undefined) return undefined
+  const configDir = children.safeConfigDir(await $.env.get('CLAUDE_CONFIG_DIR'))
+  for (const path of children.processRecordPaths(home, { configDir }, pid)) {
+    const host = children.hostIdOf(await readJson($, path), own)
+    if (host) {
+      hostKnownFor = own
+      hostKnown = host
+      return host
+    }
+  }
+  return undefined
+}
+
+/**
+ * The desktop app's record of a session: `<id>.json`, two folders down in its
+ * sessions folder. `near` is a folder to try first (where a sibling was found).
+ */
+async function desktopRecord($: $, home: string, host: string, near?: string): Promise<{ dir: string; rec: unknown } | undefined> {
+  const tryDir = async (dir: string) => {
+    const rec = await readJson($, `${dir}/${host}.json`)
+    return rec === undefined ? undefined : { dir, rec }
+  }
+  if (near) {
+    const got = await tryDir(near)
+    if (got) return got
+  }
+  const base = `${home}/${children.DESKTOP_SESSIONS_DIR}`
+  const subdirs = async (d: string) => {
+    try {
+      return (await $.fs.list(d)).filter(e => e.kind === 'dir').map(e => `${d}/${e.name}`)
+    } catch {
+      return []
+    }
+  }
+  for (const a of await subdirs(base)) {
+    for (const b of await subdirs(a)) {
+      if (b === near) continue
+      const got = await tryDir(b)
+      if (got) return got
+    }
+  }
+  return undefined
+}
+
+/**
+ * The parent of a linked session the desktop app started: its transcript id and
+ * its app id, read from the app's records. `'later'` when this session's own
+ * records are not readable yet; undefined when it has no parent there.
+ */
+async function desktopParent($: $, home: string, own: string): Promise<{ parent: string; parentHost: string } | 'later' | undefined> {
+  if ((await $.env.get('CLAUDE_CODE_ENTRYPOINT')) !== 'claude-desktop') return undefined
+  const host = await ownHostId($, home, own)
+  if (!host) return 'later'
+  // The app's record of a session names its folder and its title: nothing of a legal folder's session is opened.
+  if (await isLegal($, [await $.session.root(), await $.session.cwd()], home)) return undefined
+  const mine = await desktopRecord($, home, host)
+  if (!mine) return 'later'
+  const parentHost = children.spawnedFromOf(mine.rec, host)
+  if (!parentHost) return undefined
+  const theirs = await desktopRecord($, home, parentHost, mine.dir)
+  const parent = theirs ? children.cliSessionOf(theirs.rec, parentHost) : undefined
+  return parent ? { parent, parentHost } : 'later'
+}
+
+/** A linked session whose records are not readable at its start looks again at its next turns, this many times in all. */
+const ANNOUNCE_TRIES = 4
+let announceTriesFor: string | undefined
+let announceTries = 0
+
 /**
  * A session started from another session's Bash call (it inherits that
  * session's CLAUDE_CODE_SESSION_ID, or a clean-environment launcher named it in
- * BRAIN_DRAIN_PARENT) writes one record naming its parent, once
+ * BRAIN_DRAIN_PARENT), or started by the desktop app from another session (a
+ * linked session, MC-9199), writes one record naming its parent, once
  * per session, so the parent's mod can show it. Nothing from a legal folder.
  */
 async function announceChild($: $, home: string | undefined, interactive: boolean): Promise<void> {
   if (!home || !canMove) return
   const own = await $.session.id()
   if (announcedFor === own || !children.safeId(own)) return
-  announcedFor = own
-  const parent = children.parentOf(await $.env.get('CLAUDE_CODE_SESSION_ID'), own)
+  let parent = children.parentOf(await $.env.get('CLAUDE_CODE_SESSION_ID'), own)
     ?? children.parentOf(await $.env.get('BRAIN_DRAIN_PARENT'), own)
-  if (!parent) return
+  let parentHost: string | undefined
+  if (!parent) {
+    const d = await desktopParent($, home, own)
+    if (d === 'later') {
+      if (announceTriesFor !== own) {
+        announceTriesFor = own
+        announceTries = 0
+      }
+      if (++announceTries < ANNOUNCE_TRIES) return
+    }
+    if (d === undefined || d === 'later') {
+      announcedFor = own
+      return
+    }
+    parent = d.parent
+    parentHost = d.parentHost
+  }
+  announcedFor = own
   const root = await $.session.root()
   const cwd = await $.session.cwd()
   if (await isLegal($, [root, cwd], home)) return
-  let pid: number | undefined
-  try {
-    // The shell's parent is this Claude Code process; CLAUDE_PID would name the parent's.
-    const r = await $.process.run(['sh', '-c', 'echo $PPID'], { timeoutMs: 5000 })
-    const n = Number(r.stdout.trim())
-    if (r.exitCode === 0 && Number.isInteger(n) && n > 1) pid = n
-  } catch {
-    // no pid: the parent falls back to the transcript's last write
-  }
+  const pid = await ownPid($)
   let configDir = children.safeConfigDir(await $.env.get('CLAUDE_CONFIG_DIR'))
   // A configuration folder the legal rule refuses is left out of the record, so
   // the parent never opens anything there and its path is not written down.
   if (configDir && await isLegal($, [configDir], home)) configDir = undefined
   const rec: children.ChildRecord = {
     v: 1, parent, session: own, startedAt: await $.clock.now(), root, cwd, interactive,
-    ...(pid ? { pid } : {}), ...(configDir ? { configDir } : {}),
+    ...(pid ? { pid } : {}), ...(configDir ? { configDir } : {}), ...(parentHost ? { parentHost } : {}),
   }
   const dir = `${home}/.claude/${children.CHILDREN_DIR}`
   await $.process.run(['mkdir', '-p', dir], { timeoutMs: 5000 })
@@ -662,12 +798,13 @@ async function pruneChildren($: $, home: string | undefined): Promise<void> {
 }
 
 /** Whether the child's process still runs as that session, from Claude Code's own record of it; its user-given name too. */
-async function childAlive($: $, home: string, pid: number, rec: children.ChildRecord): Promise<{ alive: boolean; name?: string }> {
+async function childAlive($: $, home: string, pid: number, rec: children.ChildRecord): Promise<{ alive: boolean; idle?: boolean; name?: string }> {
   // Only `<pid>.json`, under the child's configuration folder first; the `.key` file beside it is never opened.
   for (const path of children.processRecordPaths(home, rec, pid)) {
-    const s = (await readJson($, path)) as { sessionId?: unknown; name?: unknown; nameSource?: unknown } | undefined
+    const s = (await readJson($, path)) as { sessionId?: unknown; name?: unknown; nameSource?: unknown; status?: unknown } | undefined
     if (!s || s.sessionId !== rec.session) continue
-    return { alive: true, ...(s.nameSource === 'user' && typeof s.name === 'string' ? { name: s.name } : {}) }
+    // A session waiting at its prompt says so (a linked session stays open between tasks).
+    return { alive: true, idle: s.status === 'idle', ...(s.nameSource === 'user' && typeof s.name === 'string' ? { name: s.name } : {}) }
   }
   return { alive: false }
 }
@@ -690,6 +827,11 @@ async function childAgents($: $, m: DrainMeta, list: DrainAgent[]): Promise<void
   const now = await $.clock.now()
   const tp = m.transcriptPath
   const projects = tp.slice(0, tp.lastIndexOf('/', tp.lastIndexOf('/') - 1))
+  // A linked session names this one by its desktop app id too (MC-9199). Until
+  // that id is known here, a record naming only another transcript id is looked
+  // at again on the next refresh instead of set aside.
+  const ownHost = await ownHostId($, m.home, own)
+  const hostSettled = ownHost !== undefined || (await $.env.get('CLAUDE_CODE_ENTRYPOINT')) !== 'claude-desktop'
   const stale: string[] = []
   for (const e of entries) {
     if (e.kind !== 'file' || !e.name.endsWith('.json') || childIgnored.has(e.name)) continue
@@ -701,7 +843,8 @@ async function childAgents($: $, m: DrainMeta, list: DrainAgent[]): Promise<void
         continue
       }
       const rec = children.parseRecord(await readJson($, path))
-      if (!rec || rec.parent !== own || (await isLegal($, [rec.root, rec.cwd], m.home))) {
+      if (rec && !children.namesParent(rec, own, ownHost) && !hostSettled && rec.parentHost) continue
+      if (!rec || !children.namesParent(rec, own, ownHost) || (await isLegal($, [rec.root, rec.cwd], m.home))) {
         childIgnored.add(e.name)
         continue
       }
@@ -739,17 +882,18 @@ async function childAgents($: $, m: DrainMeta, list: DrainAgent[]): Promise<void
     if (c.endedMs === undefined && c.rec.pid !== undefined) {
       const live = await childAlive($, m.home, c.rec.pid, c.rec)
       if (live.name) c.name = live.name
+      c.idle = live.idle === true
       if (!live.alive) c.endedMs = Math.max(st.mtimeMs, c.rec.startedAt)
     }
-    const status = c.rec.pid === undefined ? undefined : c.endedMs === undefined ? 'running' : 'completed'
+    const status = c.rec.pid === undefined ? undefined : c.endedMs !== undefined ? 'completed' : c.idle ? 'idle' : 'running'
     const a = c.acc
     // A live process is listed from its start; its figures read '–' until its first response ends.
-    if (a.requests === 0 && status !== 'running') continue
+    if (a.requests === 0 && status !== 'running' && status !== 'idle') continue
     list.push({
       id: c.rec.session, label: children.childLabel(c.rec, c.name), tokens: a.tokens, output: a.output, context: a.context,
       requests: a.requests, model: a.model, effort: a.effort, mtimeMs: st.mtimeMs, process: true,
       ...(status === undefined ? {} : { status }),
-      runS: ((c.endedMs ?? (status === 'running' ? now : st.mtimeMs)) - c.rec.startedAt) / 1000,
+      runS: ((c.endedMs ?? (status === 'running' || status === 'idle' ? now : st.mtimeMs)) - c.rec.startedAt) / 1000,
     })
   }
   if (stale.length > 0) await $.process.run(['rm', '-f', ...stale], { timeoutMs: 5000 }).catch(() => undefined)
@@ -878,6 +1022,29 @@ async function notifySettings($: $): Promise<DrainNotify> {
 
 let notifyChain: Promise<unknown> = Promise.resolve()
 
+/**
+ * When the rate limits last came in with a response, epoch seconds (MC-8962).
+ * The engine's figures are its last response's and carry no time, so the mod
+ * stamps one: at the end of each main-thread request, and whenever the engine
+ * says the five-hour figure moved (a subagent's request included). A subagent's response
+ * that leaves the figure unchanged stamps nothing, so the time can only read
+ * older than it is, never fresher. Held per process, as the engine holds the
+ * figures; a new process starts with no figure and no time.
+ */
+let limitsAtS: number | undefined
+
+/**
+ * The notice's figures: the engine's, measured against the compaction window when it
+ * is smaller than the model's (MC-9214), with the point where the session really
+ * compacts, which caps the token levels (MC-9297). Before the first breakdown is read
+ * there is no point, and the token levels stand uncapped.
+ */
+async function noticeFigures($: $, usage: Awaited<ReturnType<$['session']['usage']>>): Promise<notify.Figures> {
+  const r = await read($, reading)
+  const point = core.compactionPoint(r?.compaction, r?.window ?? usage.context.window)
+  return notify.figures(usage.context, core.limitsFrom(usage.rateLimits), limitsAtS, r?.compaction?.window, point)
+}
+
 /** What a note marked as told: the thresholds it reported, and the meta it set with what stood before. */
 type Taken = { text: string; crossed: string[]; told: Partial<DrainMeta>; was: Partial<DrainMeta> }
 
@@ -899,7 +1066,7 @@ function takeNotice($: $): Promise<Taken | undefined> {
     if (!n.on) return undefined
     await syncSession($)
     const usage = await $.session.usage()
-    const f = notify.figures(usage.context, core.limitsFrom(usage.rateLimits))
+    const f = await noticeFigures($, usage)
     const m = await getMeta($)
     const prior = m.notified ?? []
     // A large fall since the last figure is a compaction (or a rewind), whether or
@@ -963,16 +1130,26 @@ function clearContextStages($: $): Promise<unknown> {
 /** Stores the notice fields given, over the ones the user set before. */
 async function saveNotify($: $, change: Partial<DrainNotify>): Promise<void> {
   // `v` marks a block this version stored, so it is never read as the one 0.2.1 saved along.
-  const set = { ...((await storedNotify($)) ?? {}), ...change, v: 2 }
+  const set: Record<string, unknown> = { ...((await storedNotify($)) ?? {}), ...change, v: 2 }
+  // The context levels are one setting (MC-9297): a change to either kind replaces
+  // both. Token levels are stored only when there are some, so a block of
+  // percentages alone reads as it did before they existed.
+  if (change.context !== undefined || change.contextTokens !== undefined) {
+    set.context = change.context ?? []
+    if (change.contextTokens !== undefined && change.contextTokens.length > 0) set.contextTokens = change.contextTokens
+    else delete set.contextTokens
+  }
   await setPrefs($, { notify: notify.sanitize(set) }, set)
 }
 
 const ASKED_KEY = 'notifyAsked'
-const ASK_ON = 'On at 20, 30, 35, 50%'
+const ASK_ON = 'On at 300K and 340K'
 const ASK_OFF = 'Off'
 const ASK_QUESTION =
-  'Brain Drain can tell Claude how full its context is, so a session knows when to wind down: a note at 20%, ' +
-  'at 30% to finish the piece in hand and start nothing new, a suggestion to finish and close at 35%, and at 50% to close now. Under Other, type your own levels, e.g. 25 40 60. Turn it on?'
+  'Brain Drain can tell Claude how full its context is, so a session knows when to wind down: at 300K tokens ' +
+  'to finish the piece in hand and start nothing new, and at 340K to close now. Each fires at its level, or 20K under ' +
+  'the point where the session would compact when that comes first, so a session that compacts sooner is still told in time. Under Other, type your own ' +
+  'levels, e.g. 250k 320k, or percentages such as 30 50. Turn it on?'
 
 /**
  * Setting up: the first interactive session of a user who never chose any
@@ -991,7 +1168,7 @@ async function askAtSetup($: $): Promise<void> {
   } catch (err) {
     // Dismissed, refused by a hook, or a host that cannot ask: the default stands, and the user is told.
     $.ui.log(`brain-drain: setup question: ${String(err)}`, { to: 'debug' })
-    await $.ui.toast('Brain Drain: the context notice is on at 20, 30, 35 and 50%. /drain notify off stops it; /drain notify changes it.')
+    await $.ui.toast('Brain Drain: the context notice is on at 300K and 340K tokens. /drain notify off stops it; /drain notify changes it.')
     return
   }
   const levels = notify.levelsFrom(answer)
@@ -1000,12 +1177,12 @@ async function askAtSetup($: $): Promise<void> {
     await $.ui.toast('Context notice off. /drain notify on turns it on.')
   } else if (answer === ASK_ON) {
     await saveNotify($, { on: true })
-    await $.ui.toast('Context notice on at 20, 30, 35 and 50%. /drain notify shows or changes it.')
-  } else if (levels && levels.length > 0) {
-    await saveNotify($, { on: true, context: levels })
-    await $.ui.toast(`Context notice on at ${levels.join(', ')}%. /drain notify shows or changes it.`)
+    await $.ui.toast('Context notice on at 300K and 340K tokens. /drain notify shows or changes it.')
+  } else if (levels && levels.context.length + levels.contextTokens.length > 0) {
+    await saveNotify($, { on: true, ...levels })
+    await $.ui.toast(`Context notice on at ${notify.contextLabel(levels)}. /drain notify shows or changes it.`)
   } else {
-    await $.ui.toast('Brain Drain read no levels in that answer; the notice is on at 20, 30, 35 and 50%. /drain notify changes it.')
+    await $.ui.toast('Brain Drain read no levels in that answer; the notice is on at 300K and 340K tokens. /drain notify changes it.')
   }
 }
 
@@ -1028,8 +1205,8 @@ async function notifyCommand($: $, args: string): Promise<string> {
     const n = await notifySettings($)
     const usage = await $.session.usage()
     const account = await noteAccount($)
-    const now = notify.factsLine(notify.figures(usage.context, core.limitsFrom(usage.rateLimits)), n, await nowS($), account)
-    return [...notify.describe(n, m.notifyEnv !== undefined, m.notifyEnvError, m.notified ?? [], now), 'Change with /drain notify on|off, context <n..>, 5h <n..>, week on|off, margin <n>, refresh <min>|off, text <kind> [n] "<text>".'].join('\n')
+    const now = notify.factsLine(await noticeFigures($, usage), n, await nowS($), account)
+    return [...notify.describe(n, m.notifyEnv !== undefined, m.notifyEnvError, m.notified ?? [], now), 'Change with /drain notify on|off, context <n|nk..>, 5h <n..>, week on|off, margin <n>, refresh <min>|off, text <kind> [n] "<text>".'].join('\n')
   }
   if (sub === 'on' || sub === 'off') {
     await save({ on: sub === 'on' })
@@ -1041,12 +1218,22 @@ async function notifyCommand($: $, args: string): Promise<string> {
   if (kind) {
     const rest = words.slice(1)
     if (rest.length === 1 && rest[0]!.toLowerCase() === 'off') {
-      await save({ [kind]: [] })
+      await save(kind === 'context' ? { context: [], contextTokens: [] } : { [kind]: [] })
       return `${sub} thresholds off.${envNote}`
+    }
+    if (kind === 'context') {
+      // Percentages and token levels (`300k`, MC-9297), one list: it replaces both kinds.
+      const bad = rest.find(w => !notify.parseLevel(w))
+      const levels = rest.length > 0 && !bad ? notify.contextLevels(rest) : undefined
+      if (!levels) {
+        return `${bad ? `"${bad}" is not a level. ` : ''}Give up to ten levels, each a percentage from 0 to 100 or a token count above 0 written with k, e.g. /drain notify context 30 50 or /drain notify context 300k 340k, or /drain notify context off.`
+      }
+      await save(levels)
+      return `${sub} thresholds: ${notify.contextLabel(levels)}.${saved.on ? '' : ' (The self-notice is off; /drain notify on turns it on.)'}${envNote}`
     }
     const nums = rest.map(w => Number(w.replace(/%$/, '')))
     if (nums.length === 0 || nums.length > 10 || !nums.every(x => Number.isFinite(x) && x >= 0 && x <= 100)) {
-      return `Give up to ten percentages from 0 to 100, e.g. /drain notify ${sub} ${kind === 'context' ? '70 90' : '80 95'}, or /drain notify ${sub} off.`
+      return `Give up to ten percentages from 0 to 100, e.g. /drain notify ${sub} 80 95, or /drain notify ${sub} off.`
     }
     const list = [...new Set(nums)].sort((a, b) => a - b)
     await save({ [kind]: list })
@@ -1080,11 +1267,15 @@ async function notifyCommand($: $, args: string): Promise<string> {
     if (k === 'week') {
       key = 'week'
       restStart = 2
-    } else if (tk && words[2] !== undefined && Number.isFinite(Number(words[2]))) {
-      key = `${tk === 'context' ? 'context' : '5h'}:${Number(words[2])}`
+    } else if (tk === 'context' && words[2] !== undefined && notify.parseLevel(words[2])) {
+      const l = notify.parseLevel(words[2])!
+      key = 'tokens' in l ? notify.tokenKey(l.tokens) : `context:${l.pct}`
+      restStart = 3
+    } else if (tk === 'fiveHour' && words[2] !== undefined && Number.isFinite(Number(words[2]))) {
+      key = `5h:${Number(words[2])}`
       restStart = 3
     } else {
-      return 'Use /drain notify text context 35 "your text", /drain notify text 5h 80 "your text" or /drain notify text week "your text". Leave the text out to clear it.'
+      return 'Use /drain notify text context 35 "your text", /drain notify text context 300k "your text", /drain notify text 5h 80 "your text" or /drain notify text week "your text". Leave the text out to clear it.'
     }
     const text = unquote(args.trim().split(/\s+/).slice(restStart).join(' '))
     // From the store, as the other fields are: a text another session saved meanwhile stays.
@@ -1096,10 +1287,10 @@ async function notifyCommand($: $, args: string): Promise<string> {
     await save({ text: next })
     const label = key.replace(':', ' ')
     if (text === '') return `Text for ${label} cleared.${envNote}`
-    const configured = key === 'week' ? saved.week : key.startsWith('context:') ? saved.context.includes(Number(key.slice(8))) : saved.fiveHour.includes(Number(key.slice(3)))
+    const configured = notify.levelSet(saved, key)
     return `When ${label} fires, the note adds: ${text}${configured ? '' : ` (No ${label} threshold is set yet.)`}${envNote}`
   }
-  return 'Unknown /drain notify option. Use /drain notify on|off, context <n..>, 5h <n..>, week on|off, margin <n>, refresh <min>|off, text <kind> [n] "<text>", or /drain notify to show the settings.'
+  return 'Unknown /drain notify option. Use /drain notify on|off, context <n|nk..>, 5h <n..>, week on|off, margin <n>, refresh <min>|off, text <kind> [n] "<text>", or /drain notify to show the settings.'
 }
 
 // ---------------------------------------------------------------- /drain
@@ -1223,6 +1414,9 @@ async function runCommand($: $, args: string): Promise<string> {
 }
 
 // ---------------------------------------------------------------- setup
+
+/** Set by the first session.start of this load; a hot reload starts it again. */
+let setupStarted = false
 
 /** Once per load of this code, from session.start. The command and the timers survive /clear. */
 async function setup($: $, interactive: boolean): Promise<void> {
@@ -1353,11 +1547,35 @@ async function seedSession($: $, interactive: boolean, blank: boolean): Promise<
 
   const usage = await $.session.usage()
   await patchReading($, r => applyContext({ ...r, rateLimits: core.limitsFrom(usage.rateLimits), costUsd: usage.cost?.usd ?? r.costUsd }, usage.context))
+  await readCompaction($, true)
   await pruneMisses($)
   await pruneShadow($, m)
   await writeSessionFile($)
   lastStatus = undefined
   await refreshStatusLine($)
+}
+
+// The window this session compacts against (MC-9214). A `summary` breakdown sends no
+// request but estimates every category locally, so it is read once a minute at most,
+// and at once after a start or a new session id. A failed call keeps what is held.
+const COMPACTION_EVERY_MS = 60_000
+let compactionReadMs: number | undefined
+
+async function readCompaction($: $, force = false): Promise<void> {
+  const now = await $.clock.now()
+  if (!force && compactionReadMs !== undefined && now - compactionReadMs < COMPACTION_EVERY_MS) return
+  compactionReadMs = now
+  let next: DrainReading['compaction']
+  try {
+    // The breakdown's threshold never carries CLAUDE_AUTOCOMPACT_PCT_OVERRIDE (MC-9217),
+    // so the mod reads it here, beside the window, and works out the real point itself.
+    const override = await $.env.get('CLAUDE_AUTOCOMPACT_PCT_OVERRIDE').catch(() => undefined)
+    next = core.compactionFrom((await $.session.usage({ breakdown: 'summary' })).context.breakdown, override)
+  } catch (err) {
+    $.ui.log(`brain-drain: compaction window: ${String(err)}`, { to: 'debug' })
+    return
+  }
+  await patchReading($, r => (core.sameCompaction(r.compaction, next) ? r : { ...r, compaction: next }))
 }
 
 function applyContext(r: DrainReading, c: { tokens?: number; window: number; percent?: number }): DrainReading {
@@ -1383,12 +1601,20 @@ function applyContext(r: DrainReading, c: { tokens?: number; window: number; per
 export const register: Register = on => {
   on('session.start', async ($, e, next) => {
     const result = await next(e)
+    // Claude Code 2.1.334 can fire a plugin's session.start twice when the plugin
+    // finishes loading after the session started. A second setup would start a
+    // second pair of clocks and register /drain again, so it runs once per load.
+    if (setupStarted) return result
+    setupStarted = true
     try {
       startInteractive = e.isInteractive
       accountRead = false
+      limitsAtS = undefined
       headlessMade = undefined
       await setup($, e.isInteractive)
     } catch (err) {
+      // A setup that failed leaves the door open for a second session.start to try again.
+      setupStarted = false
       $.ui.log(`brain-drain: setup failed: ${String(err)}`, { to: 'debug' })
     }
     return result
@@ -1410,6 +1636,7 @@ export const register: Register = on => {
       const usage = result.usage
       if (usage) {
         const endS = (await $.clock.now()) / 1000
+        limitsAtS = endS
         const prev = (await read($, reading)) ?? core.emptyReading()
         const startS = startMs / 1000
         const kind = core.classifyStep(prev, startS, usage)
@@ -1478,7 +1705,16 @@ export const register: Register = on => {
     const result = await next(e)
     try {
       await ensureSeeded($)
+      // A measurement that moved the five-hour figure came with a response (MC-8962). The
+      // first measurement after a /clear names every unit it holds; the figure is the one
+      // already held then, so it stamps nothing.
+      if (e.changed?.includes('rateLimits')) {
+        const held = (await read($, reading))?.rateLimits.find(l => l.kind === 'five_hour')
+        const got = core.limitsFrom(e.rateLimits).find(l => l.kind === 'five_hour')
+        if (got && (!held || held.pct !== got.pct || held.resetsAt !== got.resetsAt)) limitsAtS = await nowS($)
+      }
       await patchReading($, r => applyContext({ ...r, rateLimits: core.limitsFrom(e.rateLimits), costUsd: e.cost?.usd ?? r.costUsd }, e.context))
+      await readCompaction($)
       const m = await getMeta($)
       if (m.pendingMiss && e.cost && e.changed.includes('cost')) {
         const pending = m.pendingMiss
@@ -1497,6 +1733,10 @@ export const register: Register = on => {
   // its first request, so a background agent never holds the alert off.
   on('turn.start', async ($, e, next) => {
     await update($, turns, t => [...(t ?? []), e.turnId])
+    // A linked session whose records were not readable at its start looks again (MC-9199).
+    void getMeta($)
+      .then(m => announceChild($, m.home, m.interactive === true))
+      .catch(err => $.ui.log(`brain-drain: announcing to the parent session: ${String(err)}`, { to: 'debug' }))
     return next(e)
   })
 

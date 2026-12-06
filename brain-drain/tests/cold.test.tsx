@@ -142,7 +142,7 @@ test('under the prompt a narrow terminal gets the narrow form', async ($, on) =>
   const ui = await $.ui.mount({ plugin: 'brain-drain', component: 'PromptHint', surface: 'terminal', viewport: { columns: 40, rows: 24 },
     props: { isDraft: false, isWorking: false, hint: '? for shortcuts' } } as never)
   const gauge = (await rows(ui as never)).gauge!
-  expect(gauge).toBe("🧠 31% │ ◷ 5:00 │ opus")
+  expect(gauge).toBe("🧠 31% of 1M │ ◷ 5:00 │ opus")
   expect([...gauge].length).toBeLessThanOrEqual(40)
   await ui.unmount()
 })

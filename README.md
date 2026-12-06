@@ -15,7 +15,7 @@ the account changes, and every 30 minutes by default. It names the account the f
 the login's email or a short label you chose (below), else the start of the account's id, or
 `account not certain` when it is not known. The first time Brain Drain starts
 in an interactive session, it asks whether to turn that note on, and the default it offers is on,
-at 20, 30, 35 and 50%; `/drain notify off` stops it at any time. To check
+at 300K and 340K tokens of context; `/drain notify off` stops it at any time. To check
 this yourself before installing, clone the repository and run `claude plugin validate ./brain-drain`:
 its `hooks:` and `calls:` lines list everything the mod asks Claude Code to do
 ([Mods overview](https://code.claude.com/docs/en/plugins/mods/overview)).
@@ -24,7 +24,20 @@ Not made by or affiliated with Anthropic.
 
 ## What it shows
 
-- **Context:** how full the context window is, green, then yellow from 60%, red from 80%.
+- **Context:** how full the model's context window is, with the window named beside the figure
+  (`19% of 1M`, dropped first when the terminal is narrow), green, then yellow from 60%, red from
+  80%. It is the tokens in the context over the model's whole window, the figure Claude Code's
+  status line gave before v2.1.336. Since v2.1.336 the status line, like `/context` and the Context
+  panel of the Claude desktop app, measures the same tokens against the window the session
+  compacts against, which can be smaller, so it can show a larger share for the same moment. On 2 December 2026 the app's panel read `48% used,
+  191.3K / 400K` beside Brain Drain's `19%` of a 1M window. When a session compacts against a
+  window smaller than the model's, Brain Drain shows its share of that window first and colours by
+  it, so yellow and red come before the compaction: `48% of 400k · 19% of 1M`. On a narrow
+  terminal the model-window figure is dropped before the window label. A session started with
+  `CLAUDE_AUTOCOMPACT_PCT_OVERRIDE` compacts earlier in that window, and Brain Drain measures
+  against that point instead: at 50 on a 1M model the session compacts at 490K (half of what is
+  left of the window once Claude Code keeps 20K for the reply), so the band reads `61% of 490k · 30% of 1M`.
+  An override that leaves the point where it was changes nothing.
 - **Cache countdown:** how long until the prompt cache expires, using the TTL Claude Code actually
   wrote (one hour or five minutes), read from the session transcript rather than guessed; if that
   cannot be read, the last lifetime seen on this account. Its colour is its own, never the
@@ -67,17 +80,47 @@ it comes from the mod, so Claude does not take it for something you typed.
 
 ```
 Brain Drain, you@example.com, read 20:14: context 36% (362k of 1M) · 5-hour window 82% used, resets 22:00 (in 1 h 46 min) · week 40% used, resets Sun 22 Nov 08:00 (in 5 d 11 h; pace line 27%). An automatic note from the Brain Drain mod, not typed by the user.
-Set ahead of time for this level: Consider closing: finish the piece in hand and close the session, unless it clearly makes sense to go on.
+Set ahead of time for this level: Close now: finish the piece in hand, commit it, write a summary of where things stand, and end the session.
 ```
+
+When the session compacts against a window smaller than its model's, the context figure and the
+percentage levels count against that window, which is the one Claude Code's `/context` measures against:
+`context 48% of the 400k compaction window (191k; 19% of the model's 1M)`.
+
+A percentage therefore means different tokens in different sessions: 50% is 200k in a session that
+compacts against 400k and 500k in one that compacts at 1M. So the default levels are token counts,
+300k and 340k, and your own can be too, written with a k: `/drain notify context 250k 320k`. A
+token level fires at that many tokens, or
+20k under the point where the session really compacts when that comes first, so it comes before
+the compaction unless one step adds more than 20k: the note is given at a prompt or a tool
+call. Until Brain Drain has read where the session compacts, or where Claude Code gives no such
+reading (auto-compaction off, for example), a token level stands as written: in such a session on a
+window under 300k the default levels never fire. The two kinds form one list: setting either replaces both,
+and `/drain notify context 30 300k` sets one of each.
 
 Each reset gives its local clock time and how long until it. The weekday and date come only when
 the reset is not today, so a 5-hour reset just after midnight reads `resets Tue 17 Nov 00:00 (in 19 min)`.
 Once a window's reset time has passed, the line gives no figure for it until Claude Code reports
 the new window: `5-hour window reset at 18:20, no new figure yet`.
 
+The 5-hour figure is the one Claude Code's last response to this session carried, not a fresh
+reading of the account. Other sessions on the same account go on using the window while this one
+waits, for example on a long command. So when that response is more than two minutes older than
+the read, the line names its time: `5-hour window 85% used (as of 06:52)`. When Brain Drain does
+not know when the figure came in, the line says `(this session's own last reading, time not known)`.
+That is usual for the first note of a session, whose figures Claude Code may hold before the
+session's first response.
+
 The account is the email of the session's login, or `account` and the first 8 characters of its
 id when only that is known. It reads `account not certain` when Brain Drain found no login record,
-or when the login changed while the session ran; the figures are still the session's own.
+when the login changed while the session ran, or when the session was given a credential of its
+own in its environment (`CLAUDE_CODE_OAUTH_TOKEN`, `CLAUDE_CODE_OAUTH_TOKEN_FILE_DESCRIPTOR`,
+`ANTHROPIC_API_KEY` or `ANTHROPIC_AUTH_TOKEN`) and no host named its account: the folder's
+record names the folder's own login, which such a session may not be running on. It reads the
+same when its launch was marked as one on a token (`BRAIN_DRAIN_TOKEN_LAUNCH=1`) and the
+account variables are set but no credential is: Claude Code keeps the token from the shells it
+starts, so a `claude` started from such a session's shell inherits the parent's account variables
+without the token they belong to. The figures are still the session's own.
 Because the note is part of the conversation, the email it names is written into the session's
 transcript with it. A short name in `labels.json` (below) stands in for
 it, and `/drain notify refresh off` stops the timed note.
@@ -92,20 +135,28 @@ it, and `/drain notify refresh off` stops the timed note.
   ignored.
 
 - **Setting it up.** The first time Brain Drain starts in an interactive session, it asks, in Claude
-  Code's own question dialog, whether to turn the note on. The default it offers is on, at 20, 30,
-  35 and 50%. You can pick it, pick Off, or type other levels (`25 40 60`). It asks once; if the
+  Code's own question dialog, whether to turn the note on. The default it offers is on, at 300K
+  tokens to wind down and 340K to close, each at its level or 20K under the point where the session
+  would compact, whichever comes first. You can
+  pick it, pick Off, or type other levels (`250k 320k`, or percentages such as `30 50`). It asks once; if the
   question is dismissed, the offered default stands and a notice says so. If you changed any notice setting in an
   earlier version, it does not ask, and your settings stay as they were; turning the note on and off
   again cannot be told apart from never touching it, so then it asks.
-- **What each level says by default.** At 20%: for information, carry on. At 30%: wind
-  down; finish the piece in hand, commit it, and start nothing new. At 35%: consider
-  closing; finish the piece in hand and close, unless it clearly makes sense to go on. At 50%: close
-  now; finish the piece in hand, commit it, write a summary of where things stand, and end the
-  session. Your own words replace these: `/drain notify text context 35 "your words"`. The same
-  command with no words silences that level's words, and the line of facts still comes.
+- **What each level says by default.** At 300K: wind down; finish the piece in hand, commit it,
+  and start nothing new. At 340K: close now; finish the piece in hand, commit it, write a summary of
+  where things stand, and end the session. In a session that compacts at 320K or less, both levels
+  pass together 20K before the compaction, and the note carries the close-now words; one that
+  compacts between 320K and 360K gets the wind-down words at 300K and the close-now words 20K
+  before the compaction. Percentage levels
+  remain possible (`/drain notify context 20 30 35 50`), and words wait at four of them. At 20%: for
+  information, carry on. At 30%: wind down. At 35%: consider closing; finish the piece in hand and
+  close, unless it clearly makes sense to go on. At 50%: close now. Your own words replace any of
+  these: `/drain notify text context 340k "your words"`. The same command with no words silences
+  that level's words, and the line of facts still comes. Any other level brings the facts alone
+  until you give it words: `/drain notify text context 320k "your words"`.
 - It speaks once per level, after a tool call or when you send a prompt, and again only after
   the figure has dropped back below it. After a compaction, the first figure is told again. Where
-  several levels pass at once, the note carries the highest one's words. It speaks to the main
+  several levels pass at once, the note carries the words of the one that fires at the most tokens. It speaks to the main
   conversation only, never to subagents.
 - The line of facts also comes on its own, with no words after it: at a session's first prompt or
   tool call (a new session, a `/clear`, a resume, a `claude -p` run), after a compaction even below
@@ -117,18 +168,18 @@ it, and `/drain notify refresh off` stops the timed note.
   going above the pace line (the share of the week gone since your weekly reset, plus 5 points).
 - A skill, `/brain-drain:levels`, tells Claude how to read these figures itself; it loads on its own
   before a large piece of work or when Claude is asked how full its context is.
-- Other context levels: `/drain notify context 30 50`. `/drain notify off` turns the note off;
+- Other context levels: `/drain notify context 30 50`, or in tokens `/drain notify context 300k 340k`.
+  `/drain notify context off` clears them all. `/drain notify off` turns the note off;
   `/drain notify` shows what is set.
 - It works in non-interactive `claude -p` runs too, with your saved
   settings, or the default if you never chose; such a run cannot ask. Nor, when we last tested it,
-  can a session in Claude Code's VS Code chat panel, which runs as non-interactive. No figure can
-  arrive before Claude Code's first response, because the figures do not exist until then: a note
-  given before it names the account and says `no figures yet`, and the figures follow with the next
-  note.
+  can a session in Claude Code's VS Code chat panel, which runs as non-interactive. A note given
+  before Claude Code has any figure names the account and says `no figures yet`, and the figures
+  follow with the next note.
 
 For unattended runs, the environment variable `BRAIN_DRAIN_NOTIFY` overrides your saved settings
-for one run. It takes `on`, `off`, or JSON with any of these keys: `on`, `context` (a list),
-`5h` (a list), `week` (true or false), `margin`, `refresh` (minutes, 0 for off), and `text` (keys `"context:35"`, `"5h:80"`,
+for one run. It takes `on`, `off`, or JSON with any of these keys: `on`, `context` (a list of
+percentages and token levels as strings, `[30, "300k"]`; it replaces both kinds), `5h` (a list), `week` (true or false), `margin`, `refresh` (minutes, 0 for off), and `text` (keys `"context:35"`, `"context:300k"`, `"5h:80"`,
 `"week"`; words given for one level leave the other levels' words as they are). Any JSON value
 turns the notice on for that run unless it includes `"on": false`. A run with
 `BRAIN_DRAIN_NOTIFY` set is not asked the setup question. For example:
@@ -140,7 +191,7 @@ BRAIN_DRAIN_NOTIFY='{"context":[30,35],"5h":[80],"text":{"context:35":"stop and 
 ## Install
 
 Requires Claude Code v2.1.287 or later (the first version with mods). This version is tested with
-v2.1.327 on macOS; older versions of Claude Code are not tested with it. Version 0.2 also ran with
+v2.1.337 on macOS; older versions of Claude Code are not tested with it. Version 0.2 also ran with
 v2.1.301 on Linux (Ubuntu 24.04, arm64, in a dev container). Windows untested.
 
 ```
@@ -189,7 +240,7 @@ with your Claude Code version.
 | `/drain warn <seconds>` | Lead time of the expiry notice (default 60; 0 turns it off) |
 | `/drain sound on\|off` | A short chime with the expiry notice (off by default) |
 | `/drain notify ...` | The notice to Claude, above; `/drain notify` shows its settings, `/drain notify refresh <min>\|off` its timed refresh |
-| `/drain agents on\|off` | A row under the gauge for each subagent Claude Code's agent panel does not list (finished and workflow agents), with its context and output; the panel's running agents by name and size on the total line; and Claude Code processes the session started from a Bash call, each announced by its own copy of the mod in `~/.claude/fuel-gauge/children/` (a launcher that clears the environment names the parent in `BRAIN_DRAIN_PARENT`). One whose transcript cannot be found reads `no transcript` after two minutes (on by default) |
+| `/drain agents on\|off` | A row under the gauge for each subagent Claude Code's agent panel does not list (finished and workflow agents), with its context and output; the panel's running agents by name and size on the total line; and Claude Code processes the session started from a Bash call, each announced by its own copy of the mod in `~/.claude/fuel-gauge/children/` (a launcher that clears the environment names the parent in `BRAIN_DRAIN_PARENT`), and the linked sessions the Claude desktop app started from it. One whose transcript cannot be found reads `no transcript` after two minutes (on by default) |
 | `/drain help` | The full list |
 
 Styles:
@@ -223,12 +274,32 @@ for Claude Code's status line, so you can keep your own.
   `~/.claude/fuel-gauge-mod/labels.json` if you made one (above), and which account the session
   runs on: the `CLAUDE_CODE_ACCOUNT_UUID` and `CLAUDE_CODE_USER_EMAIL` variables a host such as
   the Desktop app sets, else the account named in the configuration folder's `.claude.json` (its
-  identity only; the login itself is never read).
+  identity only; the login itself is never read). It checks only whether one of the four
+  credential variables above is set; their values are never read into a file or a note. It reads
+  `CLAUDE_AUTOCOMPACT_PCT_OVERRIDE` to know where the session compacts, and asks Claude Code for the
+  session's context breakdown (`$.session.usage({ breakdown: 'summary' })`) at each session start
+  and otherwise at most once a minute.
+  It reads `BRAIN_DRAIN_TOKEN_LAUNCH`, a mark that holds `1` and no secret. Set it when you start Claude
+  Code on a long-lived token (`CLAUDE_CODE_OAUTH_TOKEN`) and name its account in the two host
+  variables.
 - With agent rows on, it also lists `~/.claude/fuel-gauge/children/` and reads each record there
   once, keeping those that name the current session; then the transcripts of the sessions they
   announce, and, for a record that gives a process id, Claude Code's own record of that process, `sessions/<pid>.json` under the
   configuration folder the record names, else under `~/.claude` (never the `.key` file beside it).
-- In a session another session started, and for each new record a parent reads, it lists the
+  A child that is waiting at its prompt (that record says `idle`) reads `idle`.
+- In a session the Claude desktop app started (`CLAUDE_CODE_ENTRYPOINT=claude-desktop`), it reads
+  Claude Code's record of its own process, `sessions/<pid>.json`, for the app's id of the session
+  (`hostSessionId`). A session started from another one with the app's linked sessions then reads
+  the app's own record of itself and of the session that started it, `<app id>.json` two folders
+  down in `~/Library/Application Support/Claude/claude-code-sessions/` (listing the folders there
+  to find it), and takes only `sessionId`
+  (to check the record is the right one), `spawnedFrom` (which session started it) and, from the
+  parent's record, `cliSessionId` (its transcript id). A side chat you forked is not counted as a
+  started session. These are the app's own records, read as they were in desktop app 18.19841.1
+  with Claude Code 2.1.334; if they change, linked sessions simply show no rows. Before any of them
+  is opened, the session's own folders go through the legal rule below.
+- In a session another session started, in a session the desktop app started, and for each new
+  record a parent reads, it lists the
   names in each folder from the session's root and working folder upward (your home folder and
   the folders above it left out) to look for a `.legal` marker; a started session does the same
   from its `CLAUDE_CONFIG_DIR`, when one is set. It opens no file there. A folder on a drive under
@@ -236,10 +307,14 @@ for Claude Code's status line, so you can keep your own.
 - Writes: one file per session and `account_ttl.json`, in the folder described above, plus its
   own saved data in Claude Code's plugin storage. Each session file names the account its 5-hour
   and weekly figures belong to (`account_uuid`, `account_email`), or `null` where that is not
-  certain, as after a `/login` to another account on the same folder (`account_source: changed`).
-- A session that another session started (it inherited `CLAUDE_CODE_SESSION_ID`, or a launcher set
-  `BRAIN_DRAIN_PARENT`) also writes one record, `~/.claude/fuel-gauge/children/<session>.json`,
-  once at its start. The record holds both session ids, its process id, its start time, its root
+  certain, as after a `/login` to another account on the same folder (`account_source: changed`)
+  or in a session started on a credential of its own (`account_source: credential`), or one that
+  inherited a token session's account variables without its token (`account_source: inherited`).
+- A session that another session started (it inherited `CLAUDE_CODE_SESSION_ID`, a launcher set
+  `BRAIN_DRAIN_PARENT`, or the desktop app started it as a linked session) also writes one record,
+  `~/.claude/fuel-gauge/children/<session>.json`, once at its start (a linked session whose app
+  records are not there yet looks again at its next few turns). The record holds both session ids,
+  for a linked session the app's id of its parent too, its process id, its start time, its root
   and working folder, whether it is interactive, and its `CLAUDE_CONFIG_DIR` if one is set and
   the same rule clears it (otherwise that one field is left out). It is written whatever the agents setting, in
   `claude -p` runs too, and also while the bridge is connected. It is never written for a folder
@@ -249,13 +324,15 @@ for Claude Code's status line, so you can keep your own.
   `claude -p` runs older than 6 hours from its `headless/` folder, records in
   `~/.claude/fuel-gauge/children/` older than 36 hours (at every session start, whatever the agents
   setting), and leftover temp files.
-- Runs `tail`, `mv` and `rm` on those files only, `mkdir` for its folders, `sh -c 'echo $PPID'`
-  once in a session another session started (to name its process for that session's agent row),
-  a check program at `~/.claude/fuel-gauge/legal-check` only if you placed one there (given the
-  folders as arguments, at the start of every session another session started (once more with its
-  `CLAUDE_CONFIG_DIR`, when set) and for each new
-  record a parent reads; they count as cleared only when it exits 0 and prints one `open` line
-  for each), and plays a bundled chime if you turn sound on. Nothing else.
+- Runs `tail`, `mv` and `rm` on those files only, `mkdir` for its folders, and
+  `sh -c 'echo $PPID'` once in a session another session or the desktop app started, to name its
+  process for that session's agent row. It plays a bundled chime if you turn sound on.
+- Runs a check program at `~/.claude/fuel-gauge/legal-check` only if you placed one there. It
+  gives the program the folders as arguments. A session another session started runs it at its
+  start, and once more with its `CLAUDE_CONFIG_DIR` when one is set; a session the desktop app
+  started runs it before it opens any of the app's records. A parent runs it for each new
+  record it reads. The folders count as cleared only when the program exits 0 and prints one
+  `open` line for each. Nothing else is run.
 
 To remove it: `claude plugin uninstall brain-drain@brain-drain`. Uninstalling leaves the session
 files in `~/.claude/fuel-gauge-mod/` and the records in `~/.claude/fuel-gauge/children/`; delete

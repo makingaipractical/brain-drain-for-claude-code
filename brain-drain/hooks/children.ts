@@ -12,6 +12,17 @@
 // script that drops inherited CLAUDE_ variables on purpose) loses that id. Such a
 // launcher names the parent in BRAIN_DRAIN_PARENT instead: a
 // plain session id of our own, so passing it carries none of Claude Code's own marks.
+//
+// The Claude desktop app starts linked sessions itself (its `start_session`
+// tool) and passes neither. It keeps the family in its own record of each
+// session instead (seen on Claude Code 2.1.334, 2 December 2026): Claude Code's
+// `sessions/<pid>.json` names the app's id for the session (`hostSessionId`,
+// `local_…`), and the app's record of that id, under
+// `~/Library/Application Support/Claude/claude-code-sessions/<a>/<b>/`, names
+// the session it was started from (`spawnedFrom.sessionId`); the parent's own
+// record names the parent's transcript id (`cliSessionId`). Only those fields
+// are taken. The app's id outlives the transcript id, which a /clear or a
+// restart changes, so the record carries both and the parent matches either.
 
 /** The folder under `~/.claude/` the records live in, beside the session files. */
 export const CHILDREN_DIR = 'fuel-gauge/children'
@@ -46,6 +57,58 @@ export type ChildRecord = {
    * Claude Code's code, not seen in a run), so the parent looks there first.
    */
   configDir?: string
+  /** The desktop app's id (`local_…`) of the session that started this one, for a linked session. */
+  parentHost?: string
+}
+
+/** Under the home folder: where the Claude desktop app keeps its record of each session, two folders down. */
+export const DESKTOP_SESSIONS_DIR = 'Library/Application Support/Claude/claude-code-sessions'
+
+/** A desktop app session id: `local_` and a UUID. */
+export function safeHostId(v: unknown): v is string {
+  return typeof v === 'string' && /^local_[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/.test(v)
+}
+
+/**
+ * The desktop app's id for a session, from Claude Code's record of its process:
+ * only when that record still names the session (a pid can be reused) and the
+ * process was started by the desktop app.
+ */
+export function hostIdOf(processRecord: unknown, session: string): string | undefined {
+  if (typeof processRecord !== 'object' || processRecord === null) return undefined
+  const r = processRecord as Record<string, unknown>
+  if (r.sessionId !== session || r.entrypoint !== 'claude-desktop') return undefined
+  return safeHostId(r.hostSessionId) ? r.hostSessionId : undefined
+}
+
+/**
+ * The session a linked session was started from, by the desktop app's record of
+ * it: `spawnedFrom.sessionId`, when the record is this session's own. A fork
+ * the user made (a side chat, `userFork`) is a copy of the conversation, not
+ * work handed out, and is left out.
+ */
+export function spawnedFromOf(appRecord: unknown, host: string): string | undefined {
+  if (typeof appRecord !== 'object' || appRecord === null) return undefined
+  const r = appRecord as Record<string, unknown>
+  if (r.sessionId !== host) return undefined
+  const from = r.spawnedFrom
+  if (typeof from !== 'object' || from === null) return undefined
+  const f = from as Record<string, unknown>
+  if (f.userFork === true) return undefined
+  return safeHostId(f.sessionId) && f.sessionId !== host ? f.sessionId : undefined
+}
+
+/** A session's transcript id, by the desktop app's record of it (`cliSessionId`), when the record is that session's. */
+export function cliSessionOf(appRecord: unknown, host: string): string | undefined {
+  if (typeof appRecord !== 'object' || appRecord === null) return undefined
+  const r = appRecord as Record<string, unknown>
+  if (r.sessionId !== host) return undefined
+  return typeof r.cliSessionId === 'string' && safeId(r.cliSessionId) ? r.cliSessionId : undefined
+}
+
+/** Whether a record names this session as its parent: by transcript id, or by the desktop app's id when both have one. */
+export function namesParent(rec: ChildRecord, own: string, ownHost: string | undefined): boolean {
+  return rec.parent === own || (ownHost !== undefined && rec.parentHost === ownHost)
 }
 
 /**
@@ -97,6 +160,7 @@ export function parseRecord(v: unknown): ChildRecord | undefined {
     interactive: r.interactive === true,
     ...(typeof r.pid === 'number' && Number.isInteger(r.pid) && r.pid > 1 ? { pid: r.pid } : {}),
     ...(safeConfigDir(r.configDir) ? { configDir: safeConfigDir(r.configDir) } : {}),
+    ...(safeHostId(r.parentHost) ? { parentHost: r.parentHost } : {}),
   }
 }
 

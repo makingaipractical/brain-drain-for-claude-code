@@ -1,5 +1,5 @@
 // Pure logic: no `$`, so the tests call it directly. register.tsx wires it to events.
-import type { DrainLimit, DrainMiss, DrainReading, DrainStyle } from '../types'
+import type { DrainCompaction, DrainLimit, DrainMiss, DrainReading, DrainStyle } from '../types'
 
 export const STYLES: readonly DrainStyle[] = ['minimal', 'bars', 'gauge', 'compact', 'line', 'off']
 export const BAND_STYLES: readonly DrainStyle[] = ['minimal', 'bars', 'gauge', 'compact']
@@ -40,6 +40,97 @@ export function isBandStyle(s: DrainStyle): boolean {
 export function isImplausible(r: Pick<DrainReading, 'percent' | 'tokens' | 'window'>): boolean {
   if (r.window !== undefined && r.window > 0 && r.tokens !== undefined && r.tokens > r.window) return true
   return (r.percent ?? 0) > 100
+}
+
+// ---------------------------------------------------------------- the compaction window (MC-9214)
+
+/**
+ * The compaction window from a breakdown, or nothing: no breakdown (no session bound,
+ * or a host without one), auto-compaction off, or a window that is not a positive count.
+ */
+export function compactionFrom(b: { rawMaxTokens?: unknown; autoCompactThreshold?: unknown; isAutoCompactEnabled?: unknown; autocompactSource?: unknown } | undefined, pctOverride?: string): DrainCompaction | undefined {
+  if (!b || b.isAutoCompactEnabled !== true) return undefined
+  const window = b.rawMaxTokens
+  if (typeof window !== 'number' || !Number.isFinite(window) || window <= 0) return undefined
+  const t = b.autoCompactThreshold
+  const threshold = typeof t === 'number' && Number.isFinite(t) && t > 0 ? t : undefined
+  const pct = overridePct(pctOverride)
+  return { window, ...(threshold !== undefined ? { threshold } : {}), source: typeof b.autocompactSource === 'string' ? b.autocompactSource : 'unknown', ...(pct !== undefined ? { pctOverride: pct } : {}) }
+}
+
+/** `CLAUDE_AUTOCOMPACT_PCT_OVERRIDE` as Claude Code takes it: parseFloat, above 0 and at most 100, else none. */
+export function overridePct(raw: string | undefined): number | undefined {
+  const n = parseFloat(raw ?? '')
+  return n > 0 && n <= 100 ? n : undefined
+}
+
+export function sameCompaction(a: DrainCompaction | undefined, b: DrainCompaction | undefined): boolean {
+  return a === b || (a !== undefined && b !== undefined && a.window === b.window && a.threshold === b.threshold && a.source === b.source && a.pctOverride === b.pctOverride)
+}
+
+// Claude Code 2.1.334's own figures (MC-9217): the output reserve is the model's
+// output limit capped at 20,000 tokens, and the threshold sits 13,000 under the
+// window less that reserve. The breakdown's threshold is that and nothing more.
+const OUTPUT_RESERVE_CAP = 20_000
+const THRESHOLD_BUFFER = 13_000
+
+/**
+ * The token count where the session really compacts (MC-9217). Without an override it
+ * is the breakdown's threshold. With one, Claude Code takes the share of the window
+ * less the output reserve and keeps the lower of that and the threshold: 1M at 50
+ * compacts at 490,000, not 500,000. A window that came from an experiment takes the
+ * share of the model's whole window instead (Claude Code's `compactAtMost`), so 400k
+ * at 50 still compacts at its 367,000. Nothing when no window was read.
+ */
+export function compactionPoint(c: DrainCompaction | undefined, modelWindow?: number): number | undefined {
+  if (!c) return undefined
+  const reserve = c.threshold !== undefined ? Math.max(0, c.window - c.threshold - THRESHOLD_BUFFER) : OUTPUT_RESERVE_CAP
+  const threshold = c.threshold ?? c.window - reserve - THRESHOLD_BUFFER
+  if (c.pctOverride === undefined) return threshold
+  const share = (w: number) => Math.floor((w - reserve) * (c.pctOverride! / 100))
+  if (c.source === 'experiment' && modelWindow !== undefined && modelWindow > c.window) {
+    return Math.min(threshold, share(modelWindow), modelWindow - reserve - THRESHOLD_BUFFER)
+  }
+  return Math.min(threshold, share(c.window))
+}
+
+/**
+ * What the band and the notice measure the context against, when it is not the model's
+ * window: the compaction point while an override puts it under the threshold (MC-9217),
+ * else a compaction window smaller than the model's (MC-9214). `point` marks the first.
+ */
+export function measuredAgainst(r: Pick<DrainReading, 'compaction' | 'window'>): { window: number; point: boolean } | undefined {
+  const c = r.compaction
+  if (!c) return undefined
+  if (c.pctOverride !== undefined) {
+    const p = compactionPoint(c, r.window)
+    const threshold = compactionPoint({ ...c, pctOverride: undefined })
+    if (p !== undefined && threshold !== undefined && p > 0 && p < threshold) return { window: p, point: true }
+  }
+  return r.window !== undefined && r.window > 0 && c.window < r.window ? { window: c.window, point: false } : undefined
+}
+
+/** The context's tokens: the main figure's, or before the first response of a process the model figure scaled. */
+function contextTokens(r: Pick<DrainReading, 'tokens' | 'percent' | 'window'>): number | undefined {
+  return r.tokens ?? (r.percent !== undefined && r.window !== undefined && r.window > 0 ? (r.percent * r.window) / 100 : undefined)
+}
+
+/**
+ * The context's share of the compaction window, from the same tokens as the main figure
+ * (the breakdown's own `percentage` is an estimate). Before the first response of a
+ * process the tokens are not held, so the model figure is scaled. Nothing while unknown.
+ */
+export function compactionPct(r: Pick<DrainReading, 'compaction' | 'tokens' | 'percent' | 'window'>): number | undefined {
+  if (!r.compaction) return undefined
+  const tokens = contextTokens(r)
+  if (tokens === undefined) return undefined
+  return Math.round((tokens / r.compaction.window) * 100)
+}
+
+/** The context's share of `of` tokens, unrounded; nothing while the tokens are unknown. */
+export function shareOf(r: Pick<DrainReading, 'tokens' | 'percent' | 'window'>, of: number): number | undefined {
+  const tokens = contextTokens(r)
+  return tokens === undefined || of <= 0 ? undefined : (tokens / of) * 100
 }
 
 export function contextColor(pct: number | undefined, unknown: boolean, implausible: boolean): string | undefined {
@@ -183,7 +274,18 @@ export function limitLabel(kind: string): string {
 // ---------------------------------------------------------------- the view
 
 export type View = {
-  ctx: { pct?: number; unknown: boolean; implausible: boolean; color?: string }
+  /**
+   * `window`: the model's context window in tokens, what `pct` is a share of;
+   * drawn as `of 1M` beside the figure where there is room (MC-9213). The
+   * desktop app and /context measure the same tokens against the smaller
+   * compaction window, so a bare `19%` beside their `48%` reads as a fault.
+   *
+   * When the session compacts against a window smaller than the model's (MC-9214),
+   * `pct`, `window` and `color` are the compaction window's, so the colours turn
+   * before a compaction, and `full` holds the model-window figure drawn beside it:
+   * `48% of 400k · 19% of 1M`.
+   */
+  ctx: { pct?: number; unknown: boolean; implausible: boolean; color?: string; window?: number; full?: { pct?: number; window: number } }
   cache: CacheState & { color?: string; ttl: number }
   /**
    * `resetsAt` only for the 5-hour window, and only while it lies ahead.
@@ -218,12 +320,18 @@ function limitNum(l: View['limits'][number], withPct: boolean): string {
 
 export function makeView(r: DrainReading, nowS: number, drafting: boolean): View {
   const implausible = isImplausible(r)
-  const ctxColor = contextColor(r.percent, r.unknown, implausible)
   const cache = cacheState(r, nowS)
   const model = shortModel(r.model)
   const effort = effortLabel(r.effort)
+  const window = r.window !== undefined && r.window > 0 ? r.window : undefined
+  const against = measuredAgainst(r)
+  const share = against ? shareOf(r, against.window) : undefined
+  const compPct = share === undefined ? undefined : Math.round(share)
+  const ctx: View['ctx'] = against && compPct !== undefined && window !== undefined
+    ? { pct: compPct, unknown: r.unknown, implausible, color: contextColor(compPct, r.unknown, implausible), window: against.window, full: { pct: r.percent, window } }
+    : { pct: r.percent, unknown: r.unknown, implausible, color: contextColor(r.percent, r.unknown, implausible), window }
   return {
-    ctx: { pct: r.percent, unknown: r.unknown, implausible, color: ctxColor },
+    ctx,
     cache: { ...cache, color: cacheColor(cache, r.ttl), ttl: r.ttl },
     limits: viewLimits(r.rateLimits, nowS),
     modelEffort: model === undefined ? undefined : effort === undefined ? model : `${model}·${effort}`,
@@ -254,6 +362,19 @@ function pctText(v: View): string {
   const n = Math.round(v.ctx.pct)
   if (v.ctx.implausible) return `⚠ ${n}%`
   return v.ctx.unknown ? `~${n}%` : `${n}%`
+}
+
+/**
+ * ` of 1M`: what the context figure is a share of, or nothing when the window is not known.
+ * With a smaller compaction window, ` of 400k · 19% of 1M`; `short` leaves the model figure out.
+ */
+function ofWindow(v: View, short = false): string {
+  if (v.ctx.window === undefined || v.ctx.pct === undefined) return ''
+  const own = ` of ${fmtTokens(v.ctx.window)}`
+  const f = v.ctx.full
+  if (short || !f || f.pct === undefined) return own
+  const n = Math.round(f.pct)
+  return `${own} · ${v.ctx.unknown ? '~' : ''}${n}% of ${fmtTokens(f.window)}`
 }
 
 function cacheText(v: View): string | undefined {
@@ -292,8 +413,11 @@ export function bar(fraction: number, cells: number, color: string | undefined):
   return row
 }
 
-function minimalRow(v: View, withModel: boolean, withReset: boolean): Row {
-  const groups: Row[] = [[{ text: '🧠 ' }, { text: pctText(v), color: v.ctx.color, bold: true }]]
+function minimalRow(v: View, withModel: boolean, withReset: boolean, withWindow: 'full' | 'short' | 'none' = 'full'): Row {
+  const ctx: Row = [{ text: '🧠 ' }, { text: pctText(v), color: v.ctx.color, bold: true }]
+  const of = withWindow === 'none' ? '' : ofWindow(v, withWindow === 'short')
+  if (of) ctx.push({ text: of, dim: true })
+  const groups: Row[] = [ctx]
   const c = cacheText(v)
   if (c) groups.push([{ text: '◷ ', dim: true }, { text: c, color: v.cache.color }])
   groups.push(limitsGroup(v, ' · ', true, withReset))
@@ -303,11 +427,13 @@ function minimalRow(v: View, withModel: boolean, withReset: boolean): Row {
 
 function barsRow(v: View, withModel: boolean, wide: boolean): Row {
   const ctxCells = wide ? 10 : 5
-  const groups: Row[] = [[
+  const ctx: Row = [
     { text: 'ctx ', dim: true },
     ...bar((v.ctx.pct ?? 0) / 100, ctxCells, v.ctx.color),
     { text: ` ${pctText(v)}`, color: v.ctx.color, bold: true },
-  ]]
+  ]
+  if (wide && ofWindow(v)) ctx.push({ text: ofWindow(v), dim: true })
+  const groups: Row[] = [ctx]
   const c = cacheText(v)
   if (c) {
     const left = v.cache.kind === 'live' ? v.cache.left : 0
@@ -343,7 +469,7 @@ function gaugeRow(v: View, withModel: boolean, track: number): Row {
   if (track - 1 - pos > 0) needle.push({ text: '─'.repeat(track - 1 - pos), dim: true })
   needle.push({ text: ' F ', dim: true })
   const leftText = v.ctx.pct === undefined ? '–' : v.ctx.unknown ? `~${Math.round(left)}%` : `${Math.round(left)}%`
-  needle.push({ text: v.ctx.implausible ? '⚠ ?' : leftText, color: v.ctx.color, bold: true }, { text: ' left', dim: true })
+  needle.push({ text: v.ctx.implausible ? '⚠ ?' : leftText, color: v.ctx.color, bold: true }, { text: ` left${track >= 16 ? ofWindow(v, true) : ''}`, dim: true })
   const groups: Row[] = [needle]
   const c = cacheText(v)
   if (c) groups.push([{ text: '◷ ', dim: true }, { text: c, color: v.cache.color }])
@@ -378,7 +504,8 @@ function candidates(style: DrainStyle, v: View): Row[] {
   switch (style) {
     case 'minimal':
       // Widest first. When space is short, the model is dropped first, then the 5-hour reset time.
-      return [minimalRow(v, true, true), minimalRow(v, false, true), minimalRow(v, false, false), compactRow(v, true), compactRow(v, false)]
+      // Then the model-window figure beside a compaction window's (MC-9214), then the window the figure is a share of.
+      return [minimalRow(v, true, true), minimalRow(v, false, true), minimalRow(v, false, false), minimalRow(v, false, false, 'short'), minimalRow(v, false, false, 'none'), compactRow(v, true), compactRow(v, false)]
     case 'bars':
       return [barsRow(v, true, true), barsRow(v, false, true), barsRow(v, false, false), compactRow(v, true), compactRow(v, false)]
     case 'gauge':
@@ -414,7 +541,7 @@ export function renderRows(style: DrainStyle, v: View, cols?: number): Row[] {
 
 /** The `line` style: one plain line for `$.ui.status`, which takes no colour. */
 export function lineText(v: View): string {
-  const parts = [`🧠 ${pctText(v)}`]
+  const parts = [`🧠 ${pctText(v)}${ofWindow(v)}`]
   const c = cacheText(v)
   if (c) parts.push(v.cache.kind === 'expired' ? 'cache expired' : `cache ${c}`)
   for (const l of v.limits) parts.push(`${l.label} ${limitNum(l, true)}`)
@@ -605,8 +732,26 @@ export function ledgerReport(misses: DrainMiss[], nowS: number): string[] {
  *
  * All of it correct or none of it: a part the host leaves out is taken from the
  * record only when the record names the same account.
+ *
+ * A session given a credential in its environment (CLAUDE_CODE_OAUTH_TOKEN, an
+ * API key or an auth token) does not run on the folder's sign-in, so the
+ * record says nothing about it: an unattended launch on one account's
+ * long-lived token can share a folder whose record names another account
+ * (MC-9045). With such a credential and neither host variable, no account is
+ * named: source `credential`, with no uuid or email, so a reader of the session
+ * file sees why. The host's variables still name it, as without a credential.
+ *
+ * A launcher that hands a session its token and names the account in the
+ * host's variables can mark the launch (`BRAIN_DRAIN_TOKEN_LAUNCH=1`).
+ * Claude Code keeps the token from the shells it starts, but the account
+ * variables and the mark pass on, so a `claude` started from such a session's
+ * shell runs on its folder's own sign-in while its variables name the parent's
+ * account (MC-9059). The mark with no credential in sight is that case: no
+ * account is named, source `inherited`. Not the folder's account either: were
+ * the token ever hidden from mods, every marked launch would look like this,
+ * and the folder's record names another account than the token's.
  */
-export type Account = { uuid?: string; email?: string; source: 'session' | 'folder' }
+export type Account = { uuid?: string; email?: string; source: 'session' | 'folder' | 'credential' | 'inherited' }
 
 const word = (v: unknown): string | undefined => (typeof v === 'string' && v.trim() !== '' ? v.trim() : undefined)
 
@@ -621,15 +766,23 @@ export function accountInRecord(record: unknown): { uuid?: string; email?: strin
   return uuid || email ? { uuid, email } : undefined
 }
 
-/** Which account the session runs on, from the host's two variables and the folder's record. */
-export function sessionAccount(envUuid: string | undefined, envEmail: string | undefined, record: unknown): Account | undefined {
+/**
+ * Which account the session runs on, from the host's two variables and the
+ * folder's record. `credentialInEnv`: the session's environment holds a
+ * credential of its own, so the record names another sign-in than this one.
+ * `tokenLaunchMark`: a launcher marked this process's launch as one on a
+ * token, so host variables with no credential beside them were inherited.
+ */
+export function sessionAccount(envUuid: string | undefined, envEmail: string | undefined, record: unknown, credentialInEnv = false, tokenLaunchMark = false): Account | undefined {
   const uuid = word(envUuid)
   const email = word(envEmail)
   const rec = accountInRecord(record)
   if (uuid || email) {
+    if (tokenLaunchMark && !credentialInEnv) return { source: 'inherited' }
     const same = rec !== undefined && (uuid ? rec.uuid === uuid : rec.email?.toLowerCase() === email!.toLowerCase())
     return { uuid: uuid ?? (same ? rec.uuid : undefined), email: email ?? (same ? rec.email : undefined), source: 'session' }
   }
+  if (credentialInEnv) return { source: 'credential' }
   return rec ? { ...rec, source: 'folder' } : undefined
 }
 
@@ -649,7 +802,7 @@ export function sameAccount(a: Account | undefined, b: Account | undefined): boo
  * process, so an account they named never changes either.
  */
 export function accountChanged(first: Account | undefined, now: Account | undefined): boolean {
-  if (!first || first.source === 'session' || !now) return false
+  if (!first || first.source !== 'folder' || !now) return false
   return !sameAccount(first, now)
 }
 
@@ -699,7 +852,10 @@ export function labelsFrom(parsed: unknown): Labels {
 /**
  * The session file's account fields: null where the account is not known, so a
  * reader does not guess. `changed`: the folder's login changed while this
- * process ran, so its account is not known for the rest of it.
+ * process ran, so its account is not known for the rest of it. `credential`:
+ * the session runs on a credential from its environment and no host named the
+ * account (MC-9045). `inherited`: the host's variables came from a parent
+ * session's shell, with no credential (MC-9059).
  */
 
 export function accountFields(a: Account | 'changed' | undefined): Record<string, string | null> {
@@ -743,9 +899,30 @@ export function sessionFile(r: DrainReading, ids: Ids, nowS: number, account?: A
     rate_limit_7d_pct: d7.pct,
     rate_limit_7d_reset: d7.reset,
     effort_level: r.effort ?? '',
+    // The window this session compacts against and the context's share of it (MC-9214).
+    // New fields: used_percentage above stays tokens over the model's window for every reader.
+    ...compactionFields(r),
     // The account the rate limits above belong to (MC-8006); null: not known.
     ...accountFields(account),
     writer: 'mod',
+  }
+}
+
+function compactionFields(r: DrainReading): Record<string, number | string> {
+  if (!r.compaction) return {}
+  const pct = compactionPct(r)
+  // MC-9217: the point where the session really compacts, the override that set it, and
+  // the context's share of it. The fields above stay as they were.
+  const point = compactionPoint(r.compaction, r.window)
+  const pointPct = point !== undefined ? shareOf(r, point) : undefined
+  return {
+    compaction_window_size: r.compaction.window,
+    ...(r.compaction.threshold !== undefined ? { compaction_threshold: r.compaction.threshold } : {}),
+    compaction_window_source: r.compaction.source,
+    ...(pct !== undefined ? { compaction_used_percentage: pct } : {}),
+    ...(r.compaction.pctOverride !== undefined ? { autocompact_pct_override: r.compaction.pctOverride } : {}),
+    ...(point !== undefined && point > 0 ? { compaction_point: point } : {}),
+    ...(pointPct !== undefined && point !== undefined && point > 0 ? { compaction_point_used_percentage: Math.round(pointPct) } : {}),
   }
 }
 
@@ -755,7 +932,7 @@ export function emptyReading(ttl = DEFAULT_TTL, source: DrainReading['ttlSource'
 
 /** A new session in the same process (/clear): the account's TTL, limits and the model carry over, nothing else. */
 export function freshSession(prev: DrainReading): DrainReading {
-  return { ...emptyReading(prev.ttl, prev.ttlSource), rateLimits: prev.rateLimits, model: prev.model, effort: prev.effort, window: prev.window }
+  return { ...emptyReading(prev.ttl, prev.ttlSource), rateLimits: prev.rateLimits, model: prev.model, effort: prev.effort, window: prev.window, compaction: prev.compaction }
 }
 
 /** A reading restored from this mod's own earlier file (a resume or a fresh process). */
@@ -772,6 +949,12 @@ export function readingFromFile(file: unknown, fallbackTtl: number, fallbackSour
   r.window = num('context_window_size')
   r.model = typeof f.model === 'string' && f.model !== 'unknown' ? f.model : undefined
   r.effort = typeof f.effort_level === 'string' && f.effort_level !== '' ? f.effort_level : undefined
+  const cw = num('compaction_window_size')
+  if (cw !== undefined && cw > 0) {
+    const th = num('compaction_threshold')
+    const po = overridePct(typeof f.autocompact_pct_override === 'number' ? String(f.autocompact_pct_override) : undefined)
+    r.compaction = { window: cw, ...(th !== undefined ? { threshold: th } : {}), source: typeof f.compaction_window_source === 'string' ? f.compaction_window_source : 'unknown', ...(po !== undefined ? { pctOverride: po } : {}) }
+  }
   return r
 }
 
@@ -792,9 +975,9 @@ export const HELP = [
   '/drain sound on|off   play a short chime with the alert (off by default)',
   '/drain agents on|off  one row per subagent or started session under the gauge, its context (on by default)',
   '/drain agents         the subagent rows as text',
-  '/drain notify on|off  self-notice: a line of facts and what to do, to the model when a threshold is crossed (asked at setup; default on: context 20 30 35 50)',
+  '/drain notify on|off  self-notice: a line of facts and what to do, to the model when a threshold is crossed (asked at setup; default on: context 300k 340k)',
   '/drain notify         the self-notice settings and the note as it would read now',
-  '/drain notify context 30 50 | 5h 80 95 | week on|off | margin 5   thresholds (each list replaces the last; off clears)',
+  '/drain notify context 30 50 | context 300k 340k | 5h 80 95 | week on|off | margin 5   thresholds (each list replaces the last; off clears)',
   '/drain notify refresh 30 | off   the facts again this many minutes after the last note (default 30)',
   '/drain notify text context 35 "your text"   your own words after the facts when that threshold fires',
   '                      (text 5h 80 "...", text week "..."; no text clears it)',
