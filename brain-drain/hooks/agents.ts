@@ -12,12 +12,30 @@ import type { DrainAgent } from '../types'
 /** An agent counts as running, as a guess, while its file changed this recently. */
 export const RUNNING_GUESS_MS = 30_000
 export const MAX_ROWS = 5
+/** `/drain agents` lists this many, retired rows among them. */
+export const LIST_ROWS = 20
 /**
- * A done row retires once this many rows stand above it, so finished agents do
- * not fill the screen while others run. A retired agent leaves no row and no
- * "+N more"; it stays in the total line's done count and its sums.
+ * A row that is not running stays this long after its transcript's last write,
+ * then retires, so agents that are not working do not fill the block in a long
+ * session. A done one goes after a minute. Every other goes after five: a
+ * failed or stopped one, since it may want a look; an idle one, which
+ * waits between turns until a message wakes it and can wait all session; and
+ * one with no word (a workflow agent, or any agent where the engine lists
+ * none), which may only be inside a long tool call. A retired agent leaves no
+ * row and no "+N more"; it stays in the total line's counts and sums. A row
+ * comes back when its agent works again. Running rows never retire, nor does a
+ * `no transcript` row, which is made only for its first hour.
  */
-export const DONE_ROWS = 3
+export const DONE_KEEPS_MS = 60_000
+export const QUIET_KEEPS_MS = 300_000
+
+/** Whether an agent's row has had its time (see DONE_KEEPS_MS). */
+export function retired(a: DrainAgent, nowMs: number): boolean {
+  const w = activity(a, nowMs)
+  // A `no transcript` row is a warning, made only for its first hour (children.UNSEEN_ROW_MS): it keeps that hour.
+  if (w === 'running' || w === 'no transcript') return false
+  return nowMs - a.mtimeMs > (w === 'done' ? DONE_KEEPS_MS : QUIET_KEEPS_MS)
+}
 
 /**
  * One transcript's running count. A response is written as one record per content
@@ -37,6 +55,17 @@ export type Acc = {
   requests: number
   model?: string
   effort?: string
+  /**
+   * The transcript ends on the agent's closing answer: a StructuredOutput call
+   * whose result was not an error, or a reply that ended its turn with no tool
+   * call. Any later prompt, tool result or response sets it back. Read for a
+   * workflow's agents, which no agent list names and whose sidecar never says
+   * finished (of 563 workflow transcripts read on 8 December 2026, 558 ended
+   * one of these two ways; the other five broke off, and keep no word).
+   */
+  ended?: boolean
+  /** The id of the StructuredOutput call whose result would end the agent. */
+  endCall?: string
 }
 
 export function newAcc(): Acc {
@@ -60,8 +89,33 @@ export function utf8Bytes(s: string): number {
 
 const num = (v: unknown): number => (typeof v === 'number' && Number.isFinite(v) ? v : 0)
 
+type Block = { type?: unknown; name?: unknown; id?: unknown; tool_use_id?: unknown; is_error?: unknown }
+const blocks = (content: unknown): Block[] =>
+  Array.isArray(content) ? content.filter((b): b is Block => typeof b === 'object' && b !== null) : []
+
+/** A user record: the result of the closing call ends the agent (unless it was refused); anything else means it goes on. */
+function userRecord(acc: Acc, message: unknown): void {
+  const call = acc.endCall
+  const res = call === undefined ? undefined
+    : blocks((message as { content?: unknown } | null)?.content).find(b => b.type === 'tool_result' && b.tool_use_id === call)
+  if (res) {
+    acc.ended = res.is_error !== true
+    acc.endCall = undefined
+  } else acc.ended = false
+}
+
+/** A response's block: a StructuredOutput call waits for its result; another call goes on; a turn ended with none is the end. */
+function responseEnding(acc: Acc, message: { content?: unknown; stop_reason?: unknown }): void {
+  const calls = blocks(message.content).filter(b => b.type === 'tool_use')
+  const closing = calls.find(b => b.name === 'StructuredOutput' && typeof b.id === 'string')
+  acc.ended = calls.length === 0 && message.stop_reason === 'end_turn'
+  acc.endCall = closing ? (closing.id as string) : calls.length > 0 ? undefined : acc.endCall
+}
+
 function take(acc: Acc, line: string): void {
-  if (!line.includes('"usage"')) return
+  const usage = line.includes('"usage"')
+  // A user record can change only an ending: parsed only while one is pending or stands.
+  if (!usage && (!line.includes('"type":"user"') || (acc.endCall === undefined && !acc.ended))) return
   let row: unknown
   try {
     row = JSON.parse(line)
@@ -70,10 +124,12 @@ function take(acc: Acc, line: string): void {
   }
   if (typeof row !== 'object' || row === null) return
   const r = row as { type?: unknown; message?: unknown; requestId?: unknown; uuid?: unknown; effort?: unknown }
-  if (r.type !== 'assistant' || typeof r.message !== 'object' || r.message === null) return
-  const m = r.message as { id?: unknown; model?: unknown; usage?: Record<string, unknown> }
+  if (r.type === 'user') return userRecord(acc, r.message)
+  if (!usage || r.type !== 'assistant' || typeof r.message !== 'object' || r.message === null) return
+  const m = r.message as { id?: unknown; model?: unknown; usage?: Record<string, unknown>; content?: unknown; stop_reason?: unknown }
   const u = m.usage
   if (typeof u !== 'object' || u === null || m.model === '<synthetic>') return
+  responseEnding(acc, m)
   const input = num(u.input_tokens) + num(u.cache_creation_input_tokens) + num(u.cache_read_input_tokens)
   let out = num(u.output_tokens)
   const key = typeof m.id === 'string' ? m.id : typeof r.requestId === 'string' ? r.requestId : typeof r.uuid === 'string' ? r.uuid : undefined
@@ -134,13 +190,17 @@ export function detailFrom(meta: unknown): string | undefined {
  * A row's label at this level. Two agents of one type read alike
  * ("general-purpose", "general-purpose": seen live on 6 November), so a row whose
  * label another shown row shares gets its description after it, as Claude Code's
- * own panel writes it: "general-purpose bg counter". Narrow levels drop it first.
+ * own panel writes it: "general-purpose bg counter". Where that is too wide, the
+ * description stands in place of the shared type: five rows reading
+ * "opus-executor" told the reader nothing about which was which (desktop band,
+ * 8 December), while a workflow's "verify:Crash_Concurrency" does.
  */
 function rowLabel(a: DrainAgent, shared: Set<string>, lv: Level): string {
-  return lv.detail && a.detail && shared.has(a.label) ? `${a.label} ${a.detail}` : a.label
+  if (!a.detail || !shared.has(a.label)) return a.label
+  return lv.detail ? `${a.label} ${a.detail}` : a.detail
 }
 
-export type Activity = 'running' | 'running?' | 'idle' | 'done' | 'failed' | 'stopped' | 'no transcript'
+export type Activity = 'running' | 'idle' | 'done' | 'failed' | 'stopped' | 'no transcript'
 
 /** The engine's AgentStatus (2.1.316) in the row's words. Ended is completed, failed or killed. */
 const WORD: Record<string, Activity> = {
@@ -154,21 +214,25 @@ const WORD: Record<string, Activity> = {
  * The row's last word (MC-6748). First the engine's own agent list; then the
  * agent's meta sidecar, which Claude Code rewrites with `finished: true` when an
  * ordinary subagent ends (not in the types, so only a second source); then
- * `running?`, a guess from the file's last write. Nothing when none of them
- * knows: a workflow agent, which no list names and whose sidecar never says
- * finished, once its file has been quiet for 30 seconds.
+ * `running` while the file was written in the last 30 seconds. Until 8 December
+ * 2026 that guess read `running?`, a mark nobody could look up (MC-9459); it now
+ * reads like the engine's word, since a workflow's agent, the one it is mostly
+ * for, has its end read from its transcript. Nothing when none of them
+ * knows, once the file has been quiet for 30 seconds: a workflow agent inside a
+ * long tool call, say. A workflow's agent, which no list names and whose sidecar
+ * never says finished, is `finished` once its transcript ends on its closing
+ * answer (Acc.ended).
  */
 export function activity(a: DrainAgent, nowMs: number): Activity | undefined {
   const word = a.status === undefined ? undefined : WORD[a.status]
   if (word) return word
   if (a.finished) return 'done'
-  return nowMs - a.mtimeMs <= RUNNING_GUESS_MS ? 'running?' : undefined
+  return nowMs - a.mtimeMs <= RUNNING_GUESS_MS ? 'running' : undefined
 }
 
 /** Still working, as far as anyone knows: these rows sort first. */
 export function live(a: DrainAgent, nowMs: number): boolean {
-  const w = activity(a, nowMs)
-  return w === 'running' || w === 'running?'
+  return activity(a, nowMs) === 'running'
 }
 
 /** Claude Code's agent panel keeps a failed or stopped agent's row this long after it ends. */
@@ -187,11 +251,16 @@ export const PANEL_KEEPS_MS = 30_000
  * which no panel lists. An agent the panel lists is not
  * drawn twice: it is folded into the total line, by name and size.
  *
+ * That panel sits under the prompt in a terminal. The desktop app shows a running
+ * workflow as a background task in its session rail, away from the band; there and
+ * in the VS Code panel `beside` is false and nothing is folded: a live agent
+ * gets a row.
+ *
  * A failed or stopped agent's 30 seconds count from its transcript's last write,
  * which can be earlier than its end; then its row here appears a little early.
  */
-export function inPanel(a: DrainAgent, nowMs: number): boolean {
-  if (a.workflow || a.process) return false
+export function inPanel(a: DrainAgent, nowMs: number, beside = true): boolean {
+  if (!beside || a.workflow || a.process) return false
   const s = a.status
   if (s === 'running' || s === 'pending' || s === 'waiting' || s === 'idle') return true
   return (s === 'failed' || s === 'killed') && nowMs - a.mtimeMs <= PANEL_KEEPS_MS
@@ -223,13 +292,12 @@ function wordSeg(w: Activity, text: string): Seg {
 /** The total line's counts that take their word's colour or weight; the others stay faint. */
 const STRONG = new Set<Activity>(['running', 'failed', 'no transcript'])
 
-/** The states the total line counts, in the order it names them. `running?` counts as running. */
+/** The states the total line counts, in the order it names them. */
 const COUNTED: Activity[] = ['running', 'idle', 'done', 'failed', 'stopped', 'no transcript']
 
 /** An agent's state as the total line counts it. */
 function counted(a: DrainAgent, nowMs: number): Activity | undefined {
-  const w = activity(a, nowMs)
-  return w === 'running?' ? 'running' : w
+  return activity(a, nowMs)
 }
 
 /**
@@ -273,7 +341,7 @@ function cut(label: string, width: number): string {
  * it holds while it works, what it held when it stopped.
  */
 export function sizeVerb(w: Activity | undefined): string {
-  return w === 'running' || w === 'running?' || w === 'idle' ? 'holds' : 'held'
+  return w === 'running' || w === 'idle' ? 'holds' : 'held'
 }
 
 type Level = {
@@ -287,7 +355,7 @@ type Level = {
   explain: boolean
   /** Agents the panel lists, after their count: every one by name and size (at most PANEL_NAMES), the first only, or none. */
   panel: 'all' | 'first' | 'none'
-  /** Rows whose label repeats show their description after it, in a label column up to DETAIL_MAX wide. */
+  /** Rows whose label repeats show their description after it, in a label column up to DETAIL_MAX wide; without, in its place. */
   detail: boolean
 }
 /** The label column's width when it carries descriptions. */
@@ -333,11 +401,14 @@ function panelText(list: DrainAgent[], lv: Level, nowMs: number): string {
 
 /**
  * The rows under the gauge (MC-7035): one per agent Claude Code's agent panel does
- * not list (finished agents, a workflow's agents, and failed
- * or stopped ones once the panel let them go), live first, then the most recently
- * written, at most MAX_ROWS; then one total line. A done row retires once
- * DONE_ROWS rows stand above it: it is counted on the total line, not drawn. An agent the panel lists gets no
- * row: its name and size go on the total line beside its state's count.
+ * not list beside them (finished agents, a workflow's agents, and failed
+ * or stopped ones once the panel let them go; with `panelBeside` false, the
+ * desktop app and the VS Code panel, every agent), live first, then the most recently
+ * written, at most MAX_ROWS; then one total line. A row that is not running retires after a
+ * while (`retired`): it is counted on the total line, not drawn, so a session
+ * whose agents all ended long ago shows the total line alone. An agent the panel lists gets no
+ * row: its name and size go on the total line beside its state's count. `all`
+ * is the list `/drain agents` prints: nothing retired, up to LIST_ROWS.
  *
  * A row's size is the agent's context, its latest request's input + cache write +
  * cache read + output (close to the figure Claude Code reports when the agent
@@ -346,20 +417,20 @@ function panelText(list: DrainAgent[], lv: Level, nowMs: number): string {
  * The bar compares the rows' sizes, so with a single row there is none: alone, it
  * would only ever look full. Empty when the session has no agents.
  */
-export function agentRows(agents: DrainAgent[], nowMs: number, cols?: number): Row[] {
+export function agentRows(agents: DrainAgent[], nowMs: number, cols?: number, panelBeside = true, all = false): Row[] {
   if (agents.length === 0) return []
-  const folded = agents.filter(a => inPanel(a, nowMs)).sort((a, b) => ctx(b) - ctx(a))
-  const own = agents.filter(a => !inPanel(a, nowMs))
+  const folded = agents.filter(a => inPanel(a, nowMs, panelBeside)).sort((a, b) => ctx(b) - ctx(a))
+  const own = agents.filter(a => !inPanel(a, nowMs, panelBeside))
   const ranked = [...own].sort((a, b) => {
     const act = Number(live(b, nowMs)) - Number(live(a, nowMs))
     return act !== 0 ? act : b.mtimeMs - a.mtimeMs
   })
-  // Live rows first, then the rest by last write; a done row only while fewer than DONE_ROWS stand above it.
+  // Live rows first, then the rest by last write; an ended row only for its while.
   const shown: DrainAgent[] = []
   let more = 0
   for (const a of ranked) {
-    if (activity(a, nowMs) === 'done' && shown.length >= DONE_ROWS) continue
-    if (shown.length < MAX_ROWS) shown.push(a)
+    if (!all && retired(a, nowMs)) continue
+    if (shown.length < (all ? LIST_ROWS : MAX_ROWS)) shown.push(a)
     else more++
   }
   const withBar = shown.length >= 2
@@ -419,8 +490,8 @@ export function agentRows(agents: DrainAgent[], nowMs: number, cols?: number): R
   return build(LEVELS[LEVELS.length - 1]!)
 }
 
-/** The rows as plain text, for `/drain agents`. */
+/** Every agent as plain text, for `/drain agents`: the rows that retired from the block are listed here. */
 export function agentText(agents: DrainAgent[], nowMs: number): string {
   if (agents.length === 0) return 'No subagents in this session yet.'
-  return agentRows(agents, nowMs).map(plain).join('\n')
+  return agentRows(agents, nowMs, undefined, true, true).map(plain).join('\n')
 }

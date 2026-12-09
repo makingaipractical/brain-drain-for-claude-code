@@ -10,8 +10,8 @@ import { clock, fmtTokens, resetClock, timeLeft } from './core.ts'
 // On by default for the context stages (MC-6373): a session that is not told
 // does not know to look. The first interactive session asks the user, offering
 // the default levels, 300k and 340k tokens (MC-9297): at 300k the note says to
-// finish the piece in hand and start nothing new, at 340k to close. Each fires at
-// most 20k under the point where the session compacts. The percentage words stay
+// finish the piece in hand and start nothing new, at 340k to close. Each is
+// capped at 20k under the point where the session compacts. The percentage words stay
 // for users who set those levels themselves (20 is information, 30 wind down,
 // 35 consider closing, 50 close). A user's own words for a stage replace these;
 // stored as an empty string, they silence them. The 5-hour and weekly thresholds
@@ -30,7 +30,7 @@ export const DEFAULT_NOTIFY: DrainNotify = { on: true, context: [], contextToken
 export const MAX_REFRESH = 1440
 
 /**
- * A token level fires at most this many tokens under the point where the session
+ * A token level is capped at this many tokens under the point where the session
  * really compacts (MC-9297), so a level set past it still fires before the compaction.
  */
 export const COMPACTION_MARGIN = 20_000

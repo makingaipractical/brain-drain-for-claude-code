@@ -3,6 +3,36 @@
 What changed in each version of Brain Drain for Claude Code, the mod. Update with
 `claude plugin update brain-drain@brain-drain`, then `/reload-plugins`.
 
+## 0.4.3 — 2026-12-09
+
+- **The agent rows show what is working now, and finished agents make room.** In the Claude desktop
+  app and the VS Code chat panel a running subagent used to be named only inside brackets on the
+  total line, because in a terminal Claude Code's own agent panel lists it right under the prompt.
+  The desktop app shows a running workflow as a background task in its session rail, away from the
+  band; there and in the VS Code chat panel every running subagent now has its own row, at the top
+  (up to five rows; more go to `+N more`). On every surface a row whose agent is not running leaves
+  after a while, counted from its transcript's last write: a finished one after a minute; a failed,
+  stopped or idle one, and one whose state the mod cannot tell (a workflow agent between writes),
+  after five. It comes back if the agent works again. Until now up to three finished rows stayed for
+  the rest of the session, and failed, stopped, idle and workflow rows never left. The total line
+  still counts every agent, so a session whose agents all ended earlier shows that one line, and
+  `/drain agents` lists the ended ones too (up to twenty).
+- **A workflow's agents say `done` when they finish.** The mod gets no state from Claude Code for a
+  workflow's agents, so their rows read `running?` while their transcript was being written and then
+  nothing, and never left. The mod now reads the end from the transcript
+  itself: an agent whose last record is its accepted structured answer, or a reply that ended its
+  turn with no tool call, reads `done` and leaves a minute later. A later write sets it back. Of the
+  563 workflow transcripts it was tried on, 558 end that way; the other five broke off (an API
+  error, the session limit, an interruption, a reply cut off with no end) and keep no word.
+- **`running?` is gone.** A row read `running?` when the mod had no state from Claude Code and
+  guessed from the transcript's last write, and only the reply to `/drain agents on` said so. That
+  guess now reads `running`, green like every running row, and the README says what each word at
+  the end of a row means.
+- **Rows of one agent type are told apart in a narrow band too.** Two rows of one type already
+  showed each agent's description after the type when there was room. Where there is not, as in the
+  desktop app's band, the description now takes the type's place: five rows of one workflow read
+  `review:Crash_Conc…`, `review:Privacy_Da…` instead of `opus-executor` five times.
+
 ## 0.4.2 — 2026-12-06
 
 - **A context level can be a token count.** A percentage level counts against the window the
@@ -50,8 +80,8 @@ What changed in each version of Brain Drain for Claude Code, the mod. Update wit
 - **When a session compacts before its model's window is full, the gauge measures against the
   compaction window.** Claude Code can compact a session against a window smaller than its model's
   (on 2 December 2026, 400K for a 1M model in a desktop app session, set by an experiment). Brain Drain now
-  reads it from Claude Code (`$.session.usage({ breakdown: 'summary' })`, at each session start and otherwise once a minute at most)
-  and, when it is smaller, shows the share of it first and colours by it:
+  reads it from Claude Code (`$.session.usage({ breakdown: 'summary' })`, at each session start and
+  otherwise once a minute at most) and, when it is smaller, shows the share of it first and colours by it:
   `🧠 48% of 400k · 19% of 1M`. So yellow and red come before a compaction, not after it. When the
   two windows are the same, nothing changes. The session file keeps `used_percentage` as tokens
   over the model's window and adds `compaction_window_size`, `compaction_threshold`,

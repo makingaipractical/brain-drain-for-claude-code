@@ -191,7 +191,7 @@ BRAIN_DRAIN_NOTIFY='{"context":[30,35],"5h":[80],"text":{"context:35":"stop and 
 ## Install
 
 Requires Claude Code v2.1.287 or later (the first version with mods). This version is tested with
-v2.1.337 on macOS; older versions of Claude Code are not tested with it. Version 0.2 also ran with
+v2.1.340 on macOS; older versions of Claude Code are not tested with it. Version 0.2 also ran with
 v2.1.301 on Linux (Ubuntu 24.04, arm64, in a dev container). Windows untested.
 
 ```
@@ -240,7 +240,7 @@ with your Claude Code version.
 | `/drain warn <seconds>` | Lead time of the expiry notice (default 60; 0 turns it off) |
 | `/drain sound on\|off` | A short chime with the expiry notice (off by default) |
 | `/drain notify ...` | The notice to Claude, above; `/drain notify` shows its settings, `/drain notify refresh <min>\|off` its timed refresh |
-| `/drain agents on\|off` | A row under the gauge for each subagent Claude Code's agent panel does not list (finished and workflow agents), with its context and output; the panel's running agents by name and size on the total line; and Claude Code processes the session started from a Bash call, each announced by its own copy of the mod in `~/.claude/fuel-gauge/children/` (a launcher that clears the environment names the parent in `BRAIN_DRAIN_PARENT`), and the linked sessions the Claude desktop app started from it. One whose transcript cannot be found reads `no transcript` after two minutes (on by default) |
+| `/drain agents on\|off` | A row under the gauge for each subagent that is working or ended a short while ago, with its context and output. In a terminal, Claude Code's agent panel under the prompt lists the running ones, so they go by name and size on the total line and only workflow and ended agents get rows; in the desktop app and the VS Code panel every running agent has a row. A finished agent's row leaves a minute after it ended; a failed, stopped or idle one, and one whose state is not known, after five quiet minutes; the total line keeps counting them and `/drain agents` lists them too. Each row ends with the agent's state as Claude Code reports it: `running`, `idle`, `done`, `failed` or `stopped`. The mod gets no state for a workflow's agents, so theirs read `running` while the agent's transcript was written in the last 30 seconds, `done` once it ends on the agent's answer, and nothing in between. Also rows for Claude Code processes the session started from a Bash call, each announced by its own copy of the mod in `~/.claude/fuel-gauge/children/` (a launcher that clears the environment names the parent in `BRAIN_DRAIN_PARENT`), and the linked sessions the Claude desktop app started from it. One whose transcript cannot be found reads `no transcript` after two minutes (on by default) |
 | `/drain help` | The full list |
 
 Styles:
@@ -278,7 +278,7 @@ for Claude Code's status line, so you can keep your own.
   credential variables above is set; their values are never read into a file or a note. It reads
   `CLAUDE_AUTOCOMPACT_PCT_OVERRIDE` to know where the session compacts, and asks Claude Code for the
   session's context breakdown (`$.session.usage({ breakdown: 'summary' })`) at each session start
-  and otherwise at most once a minute.
+  (a /clear included) and otherwise at most once a minute.
   It reads `BRAIN_DRAIN_TOKEN_LAUNCH`, a mark that holds `1` and no secret. Set it when you start Claude
   Code on a long-lived token (`CLAUDE_CODE_OAUTH_TOKEN`) and name its account in the two host
   variables.

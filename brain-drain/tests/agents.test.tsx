@@ -75,6 +75,44 @@ describe('counting', () => {
     expect(acc.output).toBe(5)
   })
 
+  // A workflow's agents: no agent list names them and their sidecar never says finished (MC-9459, 8 December).
+  test('a transcript that ends on a StructuredOutput call and its accepted result has ended; a refused one goes on', () => {
+    const call = (msg: string, id: string) => rec(msg, 1, 0, 100, 5, { message: { id: `msg_${msg}`, model: 'claude-opus-5-5', stop_reason: 'tool_use',
+      content: [{ type: 'tool_use', id, name: 'StructuredOutput', input: {} }],
+      usage: { input_tokens: 2, cache_creation_input_tokens: 0, cache_read_input_tokens: 100, output_tokens: 5 } } })
+    const result = (id: string, error?: boolean) => JSON.stringify({ type: 'user', message: { role: 'user',
+      content: [{ type: 'tool_result', tool_use_id: id, content: error ? 'Output does not match required schema' : 'Structured output provided successfully', ...(error ? { is_error: true } : {}) }] } })
+    const attachment = JSON.stringify({ type: 'attachment', attachment: { type: 'hook_success' } })
+    const acc = agentBars.newAcc()
+    agentBars.feed(acc, lines(USER, rec('A', 0, 0, 100, 5), call('B', 'toolu_1')))
+    expect(acc.ended).toBe(false)
+    agentBars.feed(acc, lines(attachment, result('toolu_1', true)))
+    expect(acc.ended).toBe(false)
+    agentBars.feed(acc, lines(call('C', 'toolu_2'), attachment, attachment))
+    expect(acc.ended).toBe(false)
+    agentBars.feed(acc, lines(result('toolu_2')))
+    expect(acc.ended).toBe(true)
+    expect(acc.requests).toBe(3)
+  })
+
+  test('a reply that ends its turn with no tool call has ended; a later prompt or another tool call sets it back', () => {
+    const reply = (msg: string, stop: string | null, content: unknown[]) => rec(msg, 0, 0, 100, 5, { message: { id: `msg_${msg}`, model: 'claude-opus-5-5', stop_reason: stop, content,
+      usage: { input_tokens: 2, cache_creation_input_tokens: 0, cache_read_input_tokens: 100, output_tokens: 5 } } })
+    const acc = agentBars.newAcc()
+    agentBars.feed(acc, lines(reply('A', 'tool_use', [{ type: 'tool_use', id: 't1', name: 'Bash', input: {} }])))
+    expect(acc.ended).toBe(false)
+    // A text block written before the response's last block carries no stop reason yet.
+    agentBars.feed(acc, lines(reply('B', null, [{ type: 'text', text: 'Found it.' }])))
+    expect(acc.ended).toBe(false)
+    agentBars.feed(acc, lines(reply('B', 'end_turn', [{ type: 'text', text: 'Found it.' }])))
+    expect(acc.ended).toBe(true)
+    // A workflow with a schema answers a reply like that with a reminder, and the agent goes on (seen in 18 of 563 transcripts).
+    agentBars.feed(acc, lines(JSON.stringify({ type: 'user', message: { role: 'user', content: '[structured-output-enforce] You MUST call the StructuredOutput tool' } })))
+    expect(acc.ended).toBe(false)
+    agentBars.feed(acc, lines(reply('C', 'end_turn', [{ type: 'text', text: 'Done.' }])))
+    expect(acc.ended).toBe(true)
+  })
+
   test('the label is the meta\'s name, else its type, else the id', () => {
     expect(agentBars.labelFrom({ name: 'exec-hooks', agentType: 'opus-executor' }, 'x')).toBe('exec-hooks')
     expect(agentBars.labelFrom({ agentType: 'general-purpose' }, 'x')).toBe('general-purpose')
@@ -94,7 +132,7 @@ describe('rows', () => {
       agent('agent-bars', 88_185, 3_329, 5, { tokens: 354_129 }),
     ], NOW)
     expect(text).toBe([
-      '  agent-bars      ▰▰▰▰▰▰▰▱▱▱ holds  88k  wrote 3k   opus·high  running?',
+      '  agent-bars      ▰▰▰▰▰▰▰▱▱▱ holds  88k  wrote 3k   opus·high  running',
       '  rename-executor ▰▰▰▰▰▰▰▰▰▰ held  128k  wrote 12k  opus·medium',
       '  1 running · 2 agents · 1.6M tokens processed, each re-read counted · 15k written · bars against the largest',
     ].join('\n'))
@@ -177,11 +215,11 @@ describe('rows', () => {
   test('running is green and bold, done grey, failed the warning colour; nothing is red', () => {
     const rows = agentBars.agentRows([
       agent('busy', 1000, 10, 600, { status: 'running', workflow: true }),
-      agent('waits', 1000, 10, 600, { status: 'idle', workflow: true }),
-      agent('broke', 1000, 10, 600, { status: 'failed' }),
-      // Written last, so it sorts above the other ended rows and is not retired (DONE_ROWS).
-      agent('ended', 1000, 10, 500, { status: 'completed' }),
-      agent('halted', 1000, 10, 600, { status: 'killed' }),
+      agent('waits', 1000, 10, 200, { status: 'idle', workflow: true }),
+      agent('broke', 1000, 10, 200, { status: 'failed' }),
+      // Ended within their while, so none has retired.
+      agent('ended', 1000, 10, 50, { status: 'completed' }),
+      agent('halted', 1000, 10, 200, { status: 'killed' }),
     ], NOW)
     const row = (label: string) => rows.find(r => r[0]!.text.includes(label))!
     const last = (label: string) => row(label)[row(label).length - 1]!
@@ -205,8 +243,8 @@ describe('rows', () => {
   test('on the total line the running count is green and bold, the failed count the warning colour; done and the rest stay faint', () => {
     const rows = agentBars.agentRows([
       agent('busy', 1000, 10, 600, { status: 'running' }),
-      agent('ended', 1000, 10, 600, { status: 'completed' }),
-      agent('broke', 1000, 10, 600, { status: 'failed' }),
+      agent('ended', 1000, 10, 50, { status: 'completed' }),
+      agent('broke', 1000, 10, 200, { status: 'failed' }),
     ], NOW)
     const sum = rows[rows.length - 1]!
     expect(sum.find(s => s.text === '1 done')).toEqual({ text: '1 done', dim: true })
@@ -255,8 +293,21 @@ describe('rows', () => {
       agent('done', 1000, 10, 1, { status: 'completed' }),
     ], NOW).map(r => r.map(s => s.text).join(''))
     expect(rows[0]).toContain('running')
-    expect(rows[0]).not.toContain('running?')
     expect(rows[1]).not.toContain('running')
+  })
+
+  // 8 December: a reader of the desktop band could not tell what "running?" meant.
+  test('an agent seen writing in the last 30 seconds reads running, green and bold like the engine\'s word, with no question mark', () => {
+    const rows = agentBars.agentRows([
+      agent('wf-a', 2000, 10, 5, { workflow: true }),
+      agent('wf-b', 1000, 10, 10, { workflow: true }),
+    ], NOW, undefined, false)
+    for (const r of rows.slice(0, 2)) {
+      expect(r[r.length - 1]).toEqual({ text: 'running', color: 'success', bold: true })
+      expect(r.find(s => s.text.startsWith('▰'))!.color).toBe('success')
+    }
+    expect(rows.flat().some(s => s.text.includes('?'))).toBe(false)
+    expect(plain(rows[2]!)).toMatch(/^ {2}2 running · /)
   })
 
   // Four finished agents once showed with no word on any row.
@@ -273,16 +324,16 @@ describe('rows', () => {
   test('without the engine, the sidecar\'s finished says done; without either, the guess or nothing', () => {
     const word = (extra: Partial<DrainAgent>, agoS: number) => agentBars.activity(agent('x', 1, 1, agoS, extra), NOW)
     expect(word({ finished: true }, 1)).toBe('done')
-    expect(word({}, 1)).toBe('running?')
+    expect(word({}, 1)).toBe('running')
     expect(word({}, 600)).toBeUndefined()
-    expect(word({ status: 'something-new' }, 1)).toBe('running?')
+    expect(word({ status: 'something-new' }, 1)).toBe('running')
     expect(word({ status: 'running', finished: true }, 1)).toBe('running')
   })
 
   test('finished rows sort after live ones, then by last write', () => {
     const rows = agentBars.agentRows([
-      agent('old-done', 1000, 10, 900, { status: 'completed' }),
-      agent('new-done', 1000, 10, 60, { finished: true }),
+      agent('old-done', 1000, 10, 55, { status: 'completed' }),
+      agent('new-done', 1000, 10, 20, { finished: true }),
       agent('busy', 1000, 10, 300, { status: 'running', workflow: true }),
     ], NOW).map(r => r.map(s => s.text).join(''))
     expect(rows[0]).toMatch(/busy.*running$/)
@@ -291,51 +342,96 @@ describe('rows', () => {
   })
 
   test('at most five rows, then +N more on the total line', () => {
-    const many = Array.from({ length: 7 }, (_, i) => agent(`a${i}`, (i + 1) * 10_000, 1000, 100 + i))
+    const many = Array.from({ length: 7 }, (_, i) => agent(`a${i}`, (i + 1) * 10_000, 1000, 40 + i))
     const rows = agentBars.agentRows(many, NOW)
     expect(rows).toHaveLength(6)
     expect(rows.map(r => r.map(s => s.text).join(''))[5]).toBe('  7 agents · 2.8M tokens processed, each re-read counted · 7k written · +2 more · bars against the largest')
   })
 
-  // Finished agents retire once others fill the screen.
-  test('a done row retires once three rows stand above it; the done count keeps it, +N more does not', () => {
+  // Finished agents make room: an ended row leaves after its while, whatever else is on screen.
+  test('a done row leaves a minute after its last write, failed, stopped, idle and wordless ones after five; running rows stay', () => {
+    const gone = (extra: Partial<DrainAgent>, agoS: number) => agentBars.retired(agent('x', 1, 1, agoS, extra), NOW)
+    expect(gone({ status: 'completed' }, 60)).toBe(false)
+    expect(gone({ status: 'completed' }, 61)).toBe(true)
+    expect(gone({ finished: true }, 61)).toBe(true)
+    // A workflow agent between writes has no word: it may be inside a long tool call, so it gets the five minutes.
+    expect(gone({ workflow: true }, 300)).toBe(false)
+    expect(gone({ workflow: true }, 301)).toBe(true)
+    // Idle waits between turns until a message wakes it, all session if none comes.
+    for (const status of ['failed', 'killed', 'idle']) {
+      expect(gone({ status }, 300)).toBe(false)
+      expect(gone({ status }, 301)).toBe(true)
+    }
+    // A started session whose transcript is not found is a warning: its row is made from minute 2 to its first hour, and keeps all of it.
+    expect(gone({ status: 'unseen', process: true }, 3599)).toBe(false)
+    for (const status of ['running', 'pending', 'waiting']) expect(gone({ status, workflow: true }, 36_000)).toBe(false)
+  })
+
+  test('retired rows are counted on the total line, not drawn, and are not among +N more', () => {
     const texts = (list: DrainAgent[]) => agentBars.agentRows(list, NOW).map(r => r.map(s => s.text).join(''))
-    const done = (n: number) => Array.from({ length: n }, (_, i) => agent(`done${i}`, 10_000, 100, 60 + i, { status: 'completed' }))
+    const done = (n: number, agoS: number) => Array.from({ length: n }, (_, i) => agent(`done${agoS}-${i}`, 10_000, 100, agoS + i, { status: 'completed' }))
     const busy = (n: number) => Array.from({ length: n }, (_, i) => agent(`busy${i}`, 10_000, 100, 600 + i, { status: 'running', workflow: true }))
 
-    const allDone = texts(done(5))
-    expect(allDone).toHaveLength(4)
-    expect(allDone.slice(0, 3).map(r => r.trim().split(' ')[0])).toEqual(['done0', 'done1', 'done2'])
-    expect(allDone[3]).toMatch(/^ {2}5 done · /)
-    expect(allDone[3]).not.toContain('more')
+    // A long session whose agents all ended earlier: the total line alone.
+    expect(texts(done(6, 900))).toEqual(['  6 done · 600k tokens processed, each re-read counted · 600 written'])
 
-    // Two live rows leave room for one done row, the most recent.
-    const mixed = texts([...done(4), ...busy(2)])
+    // Two just ended beside four from earlier: two rows.
+    const mixed = texts([...done(4, 900), ...done(2, 10), ...busy(1)])
     expect(mixed).toHaveLength(4)
-    expect(mixed[2]).toMatch(/done0 .*done$/)
-    expect(mixed[3]).toMatch(/^ {2}2 running · 4 done · /)
+    expect(mixed[0]).toMatch(/busy0 .*running$/)
+    expect(mixed[1]).toMatch(/done10-0 .*done$/)
+    expect(mixed[3]).toMatch(/^ {2}1 running · 6 done · /)
     expect(mixed[3]).not.toContain('more')
 
     // Live rows past five go to +N more; the retired done rows are not among them.
-    const full = texts([...done(2), ...busy(6)])
+    const full = texts([...done(2, 900), ...busy(6)])
     expect(full).toHaveLength(6)
     expect(full.slice(0, 5).every(r => r.endsWith('running'))).toBe(true)
     expect(full[5]).toContain('· +1 more')
   })
 
-  test('only done rows retire: failed, stopped and wordless rows keep theirs', () => {
-    const rows = agentBars.agentRows([
-      ...['a', 'b', 'c'].map((l, i) => agent(l, 1000, 10, 60 + i, { status: 'completed' })),
-      agent('broke', 1000, 10, 700, { status: 'failed' }),
-      agent('halted', 1000, 10, 800, { status: 'killed' }),
-    ], NOW).map(r => r.map(s => s.text).join(''))
-    expect(rows).toHaveLength(6)
-    expect(rows[3]).toMatch(/broke.*failed$/)
-    expect(rows[4]).toMatch(/halted.*stopped$/)
+  test('failed and stopped rows outlast done ones, then leave too', () => {
+    const list = (agoS: number) => [
+      agent('ok', 1000, 10, agoS, { status: 'completed' }),
+      agent('broke', 1000, 10, agoS, { status: 'failed' }),
+      agent('halted', 1000, 10, agoS, { status: 'killed' }),
+    ]
+    const texts = (agoS: number) => agentBars.agentRows(list(agoS), NOW).map(r => r.map(s => s.text).join(''))
+    expect(texts(200)).toHaveLength(3)
+    expect(texts(200)[0]).toMatch(/failed$|stopped$/)
+    expect(texts(301)).toEqual(['  1 done · 1 failed · 1 stopped · 30k tokens processed, each re-read counted · 30 written'])
+  })
+
+  // The desktop app and the VS Code panel keep their agent list away from the band.
+  test('where no agent panel sits beside the gauge, a running agent gets its own row, above the ended ones', () => {
+    const list = [
+      agent('ended', 30_000, 1_000, 20, { status: 'completed' }),
+      agent('opus-executor', 226_000, 76_000, 2, { id: 'a1', status: 'running' }),
+      agent('Explore', 40_000, 3_000, 400, { id: 'a2', status: 'running', foreground: true }),
+      agent('old', 30_000, 1_000, 900, { status: 'completed' }),
+    ]
+    const rows = agentBars.agentRows(list, NOW, undefined, false).map(plain)
+    expect(rows).toHaveLength(4)
+    expect(rows[0]).toMatch(/opus-executor .*holds 226k .*running$/)
+    expect(rows[1]).toMatch(/Explore .*holds  40k .*running$/)
+    expect(rows[2]).toMatch(/ended .*held   30k .*done$/)
+    expect(rows[3]).toMatch(/^ {2}2 running · 2 done · /)
+    expect(rows[3]).not.toContain('(')
+    // In a terminal the same agents fold, as before.
+    const term = agentBars.agentRows(list, NOW).map(plain)
+    expect(term).toHaveLength(2)
+    expect(term[1]).toMatch(/^ {2}2 running \(opus-executor holds 226k, Explore 40k\) · 2 done · /)
+    expect(agentBars.inPanel(list[1]!, NOW, false)).toBe(false)
+  })
+
+  test('/drain agents lists the retired rows too', () => {
+    const list = Array.from({ length: 7 }, (_, i) => agent(`a${i}`, 10_000, 100, 900 + i, { status: 'completed' }))
+    expect(agentBars.agentRows(list, NOW)).toHaveLength(1)
+    expect(agentBars.agentText(list, NOW).split('\n')).toHaveLength(8)
   })
 
   test('a narrow terminal drops the explanation, the output and the model, then the words and half the bar', () => {
-    const list = [agent('rename-executor', 127_592, 11_676, 300), agent('agent-bars', 88_185, 3_329, 300)]
+    const list = [agent('rename-executor', 127_592, 11_676, 40), agent('agent-bars', 88_185, 3_329, 40)]
     const at = (cols: number) => agentBars.agentRows(list, NOW, cols).map(plain)
     expect(at(70)[0]).toBe('  rename-executor ▰▰▰▰▰▰▰▰▰▰ held  128k  wrote 12k  opus·high')
     expect(at(50)[0]).toBe('  rename-executor ▰▰▰▰▰▰▰▰▰▰ held  128k  opus·high')
@@ -374,7 +470,8 @@ async function boot($: any, on: any, store?: Record<string, unknown>, o: { surfa
       [`${DIR}/workflows/wf_1/agent-awf-2.meta.json`]: JSON.stringify({ agentType: 'general-purpose' }),
     },
   })
-  for (const k of w.files.keys()) w.mtimes.set(k, w.clock.now() - 600_000)
+  // Quiet for 40 seconds: past the running guess, inside the minute a row keeps.
+  for (const k of w.files.keys()) w.mtimes.set(k, w.clock.now() - 40_000)
   on('ui.render', ($2: any, e: any) => { const { Text } = $2.ui.resolve(e); return <Text key="engine">engine hint</Text> })
   await start($, o.interactive ?? true)
   return w
@@ -414,7 +511,7 @@ test('turned off it reads nothing; on, it reads every agent once, then only what
   ui = await $.ui.mount(HINT as never)
   const after = await ourRows(ui as never)
   // The row is the latest response (20k), not the sum of both (27k).
-  expect(after[1]).toBe('  exec-hooks      ▰▰▰▰▰▰▰▰▰▰ holds 20k  wrote 500  opus·high  running?')
+  expect(after[1]).toBe('  exec-hooks      ▰▰▰▰▰▰▰▰▰▰ holds 20k  wrote 500  opus·high  running')
   await ui.unmount()
 
   // No growth, no reads.
@@ -497,6 +594,21 @@ test('an agent the engine lists as running folds into the total line; the workfl
   await ui.unmount()
 })
 
+test('in the desktop app\'s band the same running agent has its own row, first', async ($, on) => {
+  on('agent.list', () => ({ value: [listed('aexec-1', 'hooks', 'opus-executor', 'running')] }))
+  await boot($, on)
+  await $.command.run(cmd('agents on'))
+  for (const surface of ['desktop', 'vscode'] as const) {
+    const ui = await $.ui.mount({ plugin: 'brain-drain', component: 'AbovePrompt', surface, props: { hasSurvey: false, bodyColumns: 200 } } as never)
+    const rows = await ourRows(ui as never)
+    expect(rows).toHaveLength(4)
+    expect(rows[1]).toBe('  exec-hooks      ▰▰▰▰▰▰▰▰▰▰ holds 6k  wrote 400  opus·high  running')
+    expect(rows[2]).toBe('  general-purpose ▰▰▰▰▰▱▱▱▱▱ held  3k  wrote 50   opus·high')
+    expect(rows[3]).toBe('  1 running · 2 agents · 9k tokens processed, each re-read counted · 450 written · bars against the largest')
+    await ui.unmount()
+  }
+})
+
 test('a foreground agent the engine lists as running is folded into the total line, as the panel lists it (seen live, 6 November)', async ($, on) => {
   on('agent.list', () => ({ value: [listed('aexec-1', 'hooks', 'opus-executor', 'running')] }))
   const w = await boot($, on)
@@ -574,6 +686,29 @@ test('a sidecar rewritten with finished: true turns the row to done at the next 
   await ui.unmount()
 })
 
+test('a workflow agent whose transcript ends on its closing answer reads done; the next write sets it back (MC-9459)', async ($, on) => {
+  const w = await boot($, on)
+  await $.command.run(cmd('agents on'))
+  const path = `${DIR}/workflows/wf_1/agent-awf-2.jsonl`
+  const ending = rec('W2', 0, 0, 3000, 60, { message: { id: 'msg_W2', model: 'claude-opus-5-5', stop_reason: 'end_turn', content: [{ type: 'text', text: 'Report written.' }],
+    usage: { input_tokens: 2, cache_creation_input_tokens: 0, cache_read_input_tokens: 3000, output_tokens: 60 } } })
+  w.files.set(path, w.files.get(path)! + lines(ending))
+  await w.clock.advance(5000)
+  await settle()
+  let ui = await $.ui.mount(HINT as never)
+  let rows = await ourRows(ui as never)
+  expect(rows[2]).toBe('  general-purpose ▰▰▰▰▰▱▱▱▱▱ held  3k  wrote 110  opus·high  done')
+  await ui.unmount()
+  w.files.set(path, w.files.get(path)! + lines(JSON.stringify({ type: 'user', message: { role: 'user', content: '[structured-output-enforce] You MUST call the StructuredOutput tool' } })))
+  w.mtimes.set(path, w.clock.now())
+  await w.clock.advance(5000)
+  await settle()
+  ui = await $.ui.mount(HINT as never)
+  rows = await ourRows(ui as never)
+  expect(rows.some(r => r.includes('general-purpose') && r.endsWith('running'))).toBe(true)
+  await ui.unmount()
+})
+
 test('a session without subagents draws nothing extra', async ($, on) => {
   const w = world(on, { context: { tokens: 1000, window: 1000000, percent: 1 }, files: { [transcript()]: lines(USER) } })
   on('ui.render', ($2: any, e: any) => { const { Text } = $2.ui.resolve(e); return <Text key="engine">engine hint</Text> })
@@ -607,17 +742,32 @@ describe('rows that share a label (live test, 6 November)', () => {
     expect(text).not.toContain('find the hooks')
   })
 
-  test('a narrow terminal drops the descriptions before anything else', () => {
+  test('a narrow terminal puts the descriptions in place of the shared type before dropping anything else', () => {
     const done = { finished: true }
     const agents = [
-      agent('general-purpose', 29_000, 7_000, 60, { ...done, detail: 'fg rivers' }),
-      agent('general-purpose', 36_000, 14_000, 120, { ...done, detail: 'bg counter' }),
+      agent('general-purpose', 29_000, 7_000, 30, { ...done, detail: 'fg rivers' }),
+      agent('general-purpose', 36_000, 14_000, 50, { ...done, detail: 'bg counter' }),
     ]
     const wide = agentBars.agentRows(agents, NOW, 200).map(plain)
-    expect(wide[0]).toContain('fg rivers')
+    expect(wide[0]).toContain('general-purpose fg rivers')
     const narrow = agentBars.agentRows(agents, NOW, 70).map(plain)
-    expect(narrow.join('\n')).not.toContain('fg rivers')
+    expect(narrow[0]!.startsWith('  fg rivers  ▰')).toBe(true)
+    expect(narrow[1]!.startsWith('  bg counter ▰')).toBe(true)
+    expect(narrow.join('\n')).not.toContain('general-purpose')
     expect(narrow.every(r => cellWidth(r) <= 70)).toBe(true)
+  })
+
+  // The picture of 8 December: five review agents of one workflow, all "opus-executor", in a band about 60 columns wide.
+  test('five running workflow agents of one type are told apart by their descriptions in a narrow band', () => {
+    const agents = ['review:Crash_Concurrency', 'review:Privacy_Data', 'review:First_Run_Robustness', 'review:Docs', 'review:Release_Notes']
+      .map((d, i) => agent('opus-executor', 200_000 + i * 10_000, 9_000, 3 + i, { workflow: true, detail: d }))
+    const rows = agentBars.agentRows(agents, NOW, 62, false).map(plain)
+    expect(rows).toHaveLength(6)
+    expect(rows.every(r => cellWidth(r) <= 62)).toBe(true)
+    expect(rows[0]).toMatch(/^ {2}review:Crash_Conc… /)
+    expect(rows[1]).toMatch(/^ {2}review:Privacy_Da… /)
+    expect(rows.slice(0, 5).every(r => r.endsWith('running'))).toBe(true)
+    expect(rows.join('\n')).not.toContain('opus-executor')
   })
 })
 

@@ -518,9 +518,9 @@ async function clearAgents($: $): Promise<void> {
 }
 
 async function setAgents($: $, next: DrainAgents): Promise<void> {
-  // The guess moves with the clock, so it is part of what counts as a change.
+  // The guess, the panel's 30 seconds and a row's time to leave move with the clock, so they are part of what counts as a change.
   const now = await $.clock.now()
-  const sig = JSON.stringify(next) + next.agents.map(a => `${agentBars.activity(a, now) ?? ''}${agentBars.inPanel(a, now) ? '+' : ''}`).join(',')
+  const sig = JSON.stringify(next) + next.agents.map(a => `${agentBars.activity(a, now) ?? ''}${agentBars.inPanel(a, now) ? '+' : ''}${agentBars.retired(a, now) ? '-' : ''}`).join(',')
   if (sig === lastAgentSig) return
   lastAgentSig = sig
   await update($, agents, () => next)
@@ -577,7 +577,8 @@ async function refreshAgents($: $): Promise<void> {
     list.push({
       id, label: t.label ?? id, ...(t.detail ? { detail: t.detail } : {}), tokens: a.tokens, output: a.output, context: a.context, requests: a.requests,
       model: a.model, effort: a.effort, mtimeMs: f.mtimeMs, ...(st === undefined ? {} : { status: st }),
-      ...(t.finished ? { finished: true } : {}),
+      // A workflow's agent never gets finished in its sidecar: its transcript's end says it instead.
+      ...(t.finished || (f.path.includes('/workflows/') && a.ended) ? { finished: true } : {}),
       ...(f.path.includes('/workflows/') ? { workflow: true } : {}),
       ...(t.foreground ? { foreground: true } : {}),
     })
@@ -1382,7 +1383,7 @@ async function runCommand($: $, args: string): Promise<string> {
         else await clearAgents($)
         $.ui.invalidate('ui.render')
         return v === 'on'
-          ? 'Subagent rows on: under the gauge, one row for each subagent of this session that Claude Code\'s own agent panel does not list: finished agents, a workflow\'s agents, failed or stopped ones once the panel lets them go, and Claude Code processes this session started from a Bash call (with how long they ran). A running subagent, in the foreground or the background, is listed by the panel and gets no row; its name and size go on the total line. "holds" (or "held") is the agent\'s context, its latest request\'s input + cache write + cache read + output, close to the figure Claude Code reports when it finishes; "wrote" is all its output. The total line\'s "tokens processed" sums every request, so a cache re-read counts each time. With two rows or more, the bars compare their sizes against the largest. A finished agent\'s row retires once three rows stand above it; the total line still counts it. Each row ends with running, idle, done, failed or stopped, as Claude Code reports the agent; "running?" is a guess from the transcript\'s last write.'
+          ? 'Subagent rows on: under the gauge, one row for each subagent that is working, and for each that ended a short while ago, plus Claude Code processes this session started from a Bash call (with how long they ran). In a terminal, Claude Code\'s own agent panel under the prompt already lists a running subagent, so there it gets no row; its name and size go on the total line. In the desktop app and the VS Code panel every running subagent has its row, at the top. "holds" (or "held") is the agent\'s context, its latest request\'s input + cache write + cache read + output, close to the figure Claude Code reports when it finishes; "wrote" is all its output. The total line\'s "tokens processed" sums every request, so a cache re-read counts each time. With two rows or more, the bars compare their sizes against the largest. A finished agent\'s row leaves a minute after it ended; a failed, stopped or idle one, and one whose state is not known, after five quiet minutes; the total line still counts it, and /drain agents lists it too. Each row ends with running, idle, done, failed or stopped, as Claude Code reports the agent. Claude Code reports nothing for a workflow\'s agents: theirs read running while their transcript was written in the last 30 seconds, done once it ends on the agent\'s answer, and no word in between.'
           : 'Subagent bars off.'
       }
       if (v !== '') return 'Use /drain agents on, /drain agents off, or /drain agents to list them.'
@@ -1812,7 +1813,7 @@ export const register: Register = on => {
     const p = await read($, prefs)
     // The desktop app and the VS Code panel raise no hint line, so the band is their only place.
     if ((p?.place ?? 'below') !== 'above' && !bandOnly(e.surface)) return others
-    const rows = await gaugeRows($, p, e.props.bodyColumns).catch(() => undefined)
+    const rows = await gaugeRows($, p, e.props.bodyColumns, e.surface).catch(() => undefined)
     if (!rows) return others
     const { Box, Text } = $.ui.resolve(e)
     return (
@@ -1831,7 +1832,7 @@ export const register: Register = on => {
     if (bandOnly(e.surface)) return engine
     const p = await read($, prefs)
     if ((p?.place ?? 'below') !== 'below') return engine
-    const rows = await gaugeRows($, p, e.viewport?.columns).catch(() => undefined)
+    const rows = await gaugeRows($, p, e.viewport?.columns, e.surface).catch(() => undefined)
     if (!rows) return engine
     const { Box, Text } = $.ui.resolve(e)
     return (
@@ -1844,7 +1845,7 @@ export const register: Register = on => {
 }
 
 /** The rows to draw, or undefined to draw nothing. Callers swallow a throw (a state read refused mid-unload) and pass the other rows through. */
-async function gaugeRows($: $, p: DrainPrefs | null, cols: number | undefined): Promise<core.Row[] | undefined> {
+async function gaugeRows($: $, p: DrainPrefs | null, cols: number | undefined, surface: string): Promise<core.Row[] | undefined> {
   const style = p?.style ?? core.DEFAULT_STYLE
   if (!core.isBandStyle(style)) return undefined
   const r = await read($, reading)
@@ -1853,7 +1854,8 @@ async function gaugeRows($: $, p: DrainPrefs | null, cols: number | undefined): 
   const rows = core.renderRows(style, view, cols)
   if (p?.agents && rows.length > 0) {
     const a = await read($, agents)
-    if (a && a.agents.length > 0) rows.push(...agentBars.agentRows(a.agents, await $.clock.now(), cols))
+    // Claude Code's agent panel sits beside the gauge in a terminal only; elsewhere a live agent gets its row here.
+    if (a && a.agents.length > 0) rows.push(...agentBars.agentRows(a.agents, await $.clock.now(), cols, !bandOnly(surface)))
   }
   return rows
 }

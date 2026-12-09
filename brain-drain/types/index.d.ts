@@ -56,7 +56,7 @@ export type DrainNotify = {
   /** Context fill thresholds, percent. */
   context: number[]
   /**
-   * Context thresholds in tokens (MC-9297): `300k` is 300000. Each fires at most 20,000
+   * Context thresholds in tokens (MC-9297): `300k` is 300000. Each is capped at 20,000
    * tokens under where the session compacts. With `context` one setting to the user:
    * setting either replaces both.
    */
@@ -91,7 +91,7 @@ export type DrainAgent = {
   mtimeMs: number
   /** The engine's word for the agent (`$.agent.list()`), when it lists it. */
   status?: string
-  /** The meta sidecar says `finished: true`, which Claude Code writes when an ordinary subagent ends. */
+  /** The meta sidecar says `finished: true`, which Claude Code writes when an ordinary subagent ends; for a workflow's agent, its transcript ends on its closing answer. */
   finished?: boolean
   /** A workflow's agent (its file under `workflows/<wf>/`): Claude Code's agent panel shows the run as one line, never this agent. */
   workflow?: boolean
