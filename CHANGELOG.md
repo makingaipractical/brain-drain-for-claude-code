@@ -3,6 +3,75 @@
 What changed in each version of Brain Drain for Claude Code, the mod. Update with
 `claude plugin update brain-drain@brain-drain`, then `/reload-plugins`.
 
+## 0.5.0 — 2026-12-16
+
+There was no public 0.4.4; what it held is in this version.
+
+- **Each agent row says how full the agent's own context window is, as a number.** The bar of
+  ten blocks is gone: it measured each row against the largest row, so three agents holding
+  134k, 140k and 145k drew 9, 10 and 10 of 10 and said nothing. A row now reads `34% of 400k`,
+  measured the way the gauge measures its own session:
+  - a session this one started, against its own window, read from the file its own copy of the mod
+    writes, and once more after it has ended, so a short `claude -p` run gets its percentage too;
+  - a subagent on this session's model, against this session's window, since Claude Code gives a mod
+    no subagent's own window;
+  - a subagent on another model, against the window a session on that model last had in the last
+    14 days, under the same configuration folder and with its window settled the same way.
+
+  Where none of these is known, the row keeps its size in tokens (`holds 134k`). From 60% the figure
+  takes the warning colour, from 80% the danger colour; in these rows a done agent's figure stays faint.
+- **Names get the room.** A name could take at most 18 characters, so `refactor the token cache
+  and its eviction test` read `refactor the toke…`. With the bar gone, and the model shown only
+  on a row whose agent runs a different model or effort from the session, a name now takes up to
+  48 characters where the band is wide enough.
+- **In the band, the agents fold to one line, and a press shows them.** In the band above the
+  prompt (the Claude desktop app, the VS Code chat panel, or a terminal with `/drain place
+  above`), the agent block starts folded to its total line, `▸ 2 running · 1 done · …`. A press on
+  that line shows every row, marked `▾`; another press folds them again. The choice is kept from
+  one session to the next. `/drain agents fold` and `/drain agents unfold` do the same. The rows
+  under the prompt in a terminal (`/drain place below`, the default there) do not fold and stay as
+  they were.
+- **The agents open in a pane, with two views.** A circled arrow, `➲`, after the total line opens
+  the agents in a pane, ended ones too (up to twenty); `/drain agents` opens the same pane. The
+  surface places it (in a terminal, above the prompt). A switch on its first line changes between:
+  - **lanes**, each agent's name, state and share of its window over a line on one clock, from
+    the first agent's start to now (to the last one's end, once none runs), with a mark where the
+    agent started and one where it ended;
+  - **list**, two lines per agent: its name and state, then a slim bar and a percentage for how full
+    it is, the tool it is in or how long it ran, what it processed and wrote, and how many requests
+    it made. Where a compaction shrank an agent that has ended, the fullest it got is there too. A
+    narrow pane drops the later figures for every agent alike.
+
+  The pane opens on the view last used; `/drain agents lanes` and `/drain agents list` open it on
+  one. While it is open, the band above the prompt shows no agents. The pane's `↩ back to the band`
+  button closes it and shows the rows in the band again. For the desktop app's small pane there is a
+  small form that lists the running agents alone; the app decides whether to give it. Where no pane
+  can open (a `-p` run, say), `/drain agents` still gives the list as text.
+- **A session you started that sat quiet and then closed now shows `done` for its minute.** Its row
+  used to count that minute from its transcript's last write, which could be long past, so the row
+  left the moment the session closed and `done` never showed. The minute now counts from when the
+  mod saw the process end, and the run time it shows runs to that moment too.
+- **A session the desktop app links to another one finds its parent more often.** The app keeps
+  the parent's transcript id only while the parent's process runs. A linked session started
+  while its parent was between processes found no id, stopped looking after four tries and
+  showed in no agent block. It now takes the transcript id of the parent's last answer, which
+  the app keeps.
+- **An agent whose transcript is between 4 and 16 MiB now gets its figures.** The mod's first
+  read took such a file whole, which Claude Code refuses for anything over 4 MiB, so the read
+  failed on every refresh and the row stayed without a figure. A file over 4 MiB is now read in
+  pieces of 4 MiB, as a file over 16 MiB already was.
+- **The first look at an agent transcript is quicker.** Since Claude Code 2.1.339 runs a mod's
+  code without a JIT compiler, nearly all of a first read went to counting the bytes read: about
+  65 ms for 4 MiB on Claude Code 2.1.341. A file read whole now takes its size from the file and
+  counts only its unfinished last line, about 1 ms. A file read in pieces is still counted.
+- **In a narrow band, two names that start alike no longer read alike.** Cut to fit, the names
+  `verify:Crash_Concurrency` and `verify:Crash_Ordering` both read `verify:Cras…`. Where that
+  would happen, each now drops the start it shares with the other: `…Concurrency`, `…Ordering`.
+- **A `/drain` setting no longer undoes one made in another session.** Each change stored the
+  session's whole copy of the settings, so one changed since in another session went back. Now a
+  change is put on top of what the store holds by then.
+- Docs: tested with Claude Code 2.1.348.
+
 ## 0.4.3 — 2026-12-09
 
 - **The agent rows show what is working now, and finished agents make room.** In the Claude desktop

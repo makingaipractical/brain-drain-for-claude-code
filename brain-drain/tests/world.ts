@@ -40,6 +40,8 @@ export type World = {
    * makes that call fail. Left out, the call answers with no breakdown. The plain call never carries one.
    */
   breakdown?: Record<string, unknown> | 'throw'
+  /** What `$.session.model()` answers; left out, the call fails. */
+  model?: string
   /** How many calls asked for a breakdown. */
   breakdownCalls: number
   /**
@@ -70,6 +72,7 @@ export type WorldOptions = {
   legalCheck?: (dirs: string[]) => { exitCode: number; stdout: string } | 'throw'
   /** `$.session.surfaces()` fails, as on a Claude Code that lacks it (MC-8315 item 6). */
   surfacesMissing?: boolean
+  model?: string
   breakdown?: Record<string, unknown> | 'throw'
 }
 
@@ -92,6 +95,7 @@ export function world(on: On, o: WorldOptions = {}): World {
     invalidates: 0,
     breakdown: o.breakdown,
     breakdownCalls: 0,
+    model: o.model,
     clear: sid => {
       wiped = true
       setSince.clear()
@@ -125,7 +129,10 @@ export function world(on: On, o: WorldOptions = {}): World {
   on('settings.read', () => ({ value: w.settings as never }))
   on('fs.read', ($, e) => {
     w.reads.push(e.path)
-    return w.files.has(e.path) ? { value: w.files.get(e.path)! } : { deny: `ENOENT ${e.path}` }
+    if (!w.files.has(e.path)) return { deny: `ENOENT ${e.path}` }
+    // The engine rejects a read whose answer would be over 4 MiB (fixtures are ASCII: a character is a byte).
+    if (w.files.get(e.path)!.length > 4 * 1024 * 1024) return { deny: `over 4 MiB ${e.path}` }
+    return { value: w.files.get(e.path)! }
   })
   on('fs.write', ($, e) => {
     w.files.set(e.path, e.text)
@@ -193,6 +200,7 @@ export function world(on: On, o: WorldOptions = {}): World {
   })
   on('session.id', () => ({ value: w.sid }))
   on('session.surfaces', () => (o.surfacesMissing ? { deny: 'not in this Claude Code' } : { value: w.surfaces as never }))
+  on('session.model', () => (w.model === undefined ? { deny: 'no model' } : { value: w.model }))
   on('session.cwd', () => ({ value: ROOT }))
   on('session.root', () => ({ value: ROOT }))
   on('session.usage', ($, e) => {

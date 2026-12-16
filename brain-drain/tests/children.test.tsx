@@ -291,8 +291,178 @@ test('the parent shows its child with its name and run time; done once its proce
   await settle()
   ui = await $.ui.mount(HINT as never)
   rows = await ourRows(ui as never)
-  expect(rows[1]).toBe('  helper-run held  31k  wrote 500  haiku·low  done 2m')
+  expect(rows[1]).toBe('  helper-run held 31k  wrote 500  haiku·low  done 2m')
   await ui.unmount()
+})
+
+// 0.4.3's review, item B: a session that sat quiet, then closed, showed no done row, since its minute counted from its last write.
+test('a child that ends long after its last write shows done for a minute from its end, then leaves', async ($, on) => {
+  const childRoot = '/work/other'
+  const childTranscript = `${HOME}/.claude/projects/-work-other/${CHILD}.jsonl`
+  const w = world(on, {
+    context: { tokens: 1000, window: 1000000, percent: 1 },
+    files: {
+      [transcript()]: `${USER}\n`,
+      [`${DIR}/${CHILD}.json`]: JSON.stringify({ v: 1, parent: SID, session: CHILD, pid: 777, startedAt: 0, root: childRoot, cwd: childRoot, interactive: false }),
+      [childTranscript]: `${USER}\n${asst('m1', 30000, 500)}\n`,
+      [`${HOME}/.claude/sessions/777.json`]: JSON.stringify({ pid: 777, sessionId: CHILD, name: 'helper-run', nameSource: 'user' }),
+    },
+  })
+  const t0 = w.clock.now()
+  w.files.set(`${DIR}/${CHILD}.json`, w.files.get(`${DIR}/${CHILD}.json`)!.replace('"startedAt":0', `"startedAt":${t0}`))
+  w.mtimes.set(childTranscript, t0)
+  on('ui.render', ($2: any, e: any) => { const { Text } = $2.ui.resolve(e); return <Text key="engine">engine hint</Text> })
+  await start($)
+  await $.command.run(cmd('agents on'))
+  // Ten quiet minutes while its process still runs: a running row stays.
+  await w.clock.advance(600_000)
+  await settle()
+  let ui = await $.ui.mount(HINT as never)
+  expect((await ourRows(ui as never))[1]).toMatch(/^ {2}helper-run .*running 10m$/)
+  await ui.unmount()
+  // The process ends: its done row shows, though its transcript's last write is ten minutes old.
+  w.files.delete(`${HOME}/.claude/sessions/777.json`)
+  await w.clock.advance(5000)
+  await settle()
+  ui = await $.ui.mount(HINT as never)
+  expect((await ourRows(ui as never))[1]).toMatch(/^ {2}helper-run .*done 10m$/)
+  await ui.unmount()
+  // A minute after its end it leaves; the total line still counts it.
+  await w.clock.advance(65_000)
+  await settle()
+  ui = await $.ui.mount(HINT as never)
+  const rows = await ourRows(ui as never)
+  expect(rows).toHaveLength(2)
+  expect(rows[1]).toMatch(/^ {2}1 done · /)
+  await ui.unmount()
+})
+
+// MC-9459: a started session's row gives the share of its own window, read from the gauge file its own mod writes.
+test('a child with its own gauge file reads its share of its window; without one, its size in tokens', async ($, on) => {
+  const childRoot = '/work/other'
+  const childTranscript = `${HOME}/.claude/projects/-work-other/${CHILD}.jsonl`
+  const w = world(on, {
+    context: { tokens: 1000, window: 1000000, percent: 1 },
+    files: {
+      [transcript()]: `${USER}\n`,
+      [`${DIR}/${CHILD}.json`]: JSON.stringify({ v: 1, parent: SID, session: CHILD, pid: 777, startedAt: 0, root: childRoot, cwd: childRoot, interactive: false }),
+      [childTranscript]: `${USER}\n${asst('m1', 30000, 500)}\n`,
+      [`${HOME}/.claude/sessions/777.json`]: JSON.stringify({ pid: 777, sessionId: CHILD, name: 'helper-run', nameSource: 'user' }),
+    },
+  })
+  const t0 = w.clock.now()
+  w.files.set(`${DIR}/${CHILD}.json`, w.files.get(`${DIR}/${CHILD}.json`)!.replace('"startedAt":0', `"startedAt":${t0}`))
+  on('ui.render', ($2: any, e: any) => { const { Text } = $2.ui.resolve(e); return <Text key="engine">engine hint</Text> })
+  await start($)
+  await $.command.run(cmd('agents on'))
+  await w.clock.advance(120_000)
+  await settle()
+  let ui = await $.ui.mount(HINT as never)
+  expect((await ourRows(ui as never))[1]).toBe('  helper-run holds 31k  wrote 500  haiku·low  running 2m')
+  await ui.unmount()
+  // Its own mod writes its file (a -p run's in the headless folder), compacting at 367k of a 400k window: the row reads against 400k, as its own gauge does.
+  w.files.set(`${HOME}/.claude/fuel-gauge-mod/headless/${CHILD}.json`, JSON.stringify({
+    writer: 'mod', session_id: CHILD, context_window_size: 1000000, used_percentage: 3,
+    compaction_window_size: 400000, compaction_threshold: 367000, compaction_window_source: 'setting',
+  }))
+  await w.clock.advance(60_000)
+  await settle()
+  ui = await $.ui.mount(HINT as never)
+  expect((await ourRows(ui as never))[1]).toBe('  helper-run 8% of 400k  wrote 500  haiku·low  running 3m')
+  await ui.unmount()
+})
+
+// With the VS Code extension's bridge as its status line, an interactive child has two files: the bridge's, with only the model's window, and its own mod's, with the compaction point its gauge reads against. The mod's wins.
+test('a child with both the bridge\'s gauge file and its own mod\'s reads against its mod\'s window', async ($, on) => {
+  const childRoot = '/work/other'
+  const childTranscript = `${HOME}/.claude/projects/-work-other/${CHILD}.jsonl`
+  const w = world(on, {
+    context: { tokens: 1000, window: 1000000, percent: 1 },
+    files: {
+      [transcript()]: `${USER}\n`,
+      [`${DIR}/${CHILD}.json`]: JSON.stringify({ v: 1, parent: SID, session: CHILD, pid: 777, startedAt: 0, root: childRoot, cwd: childRoot, interactive: true }),
+      [childTranscript]: `${USER}\n${asst('m1', 30000, 500)}\n`,
+      [`${HOME}/.claude/sessions/777.json`]: JSON.stringify({ pid: 777, sessionId: CHILD, name: 'helper-run', nameSource: 'user' }),
+      [`${HOME}/.claude/fuel-gauge/${CHILD}.json`]: JSON.stringify({ session_id: CHILD, context_window_size: 1000000, used_percentage: 3 }),
+      [`${HOME}/.claude/fuel-gauge-mod/${CHILD}.json`]: JSON.stringify({
+        writer: 'mod', session_id: CHILD, context_window_size: 1000000, used_percentage: 3,
+        compaction_window_size: 400000, compaction_threshold: 367000, compaction_window_source: 'setting',
+      }),
+    },
+  })
+  const t0 = w.clock.now()
+  w.files.set(`${DIR}/${CHILD}.json`, w.files.get(`${DIR}/${CHILD}.json`)!.replace('"startedAt":0', `"startedAt":${t0}`))
+  on('ui.render', ($2: any, e: any) => { const { Text } = $2.ui.resolve(e); return <Text key="engine">engine hint</Text> })
+  await start($)
+  await $.command.run(cmd('agents on'))
+  await w.clock.advance(120_000)
+  await settle()
+  const ui = await $.ui.mount(HINT as never)
+  expect((await ourRows(ui as never))[1]).toBe('  helper-run 8% of 400k  wrote 500  haiku·low  running 2m')
+  await ui.unmount()
+})
+
+// The window was read only every minute while the child ran, so one that ended before
+// its next read, or had ended by the time it was first seen, never got its percentage. Once ended, it is read once more.
+test('a child that ends before its window\'s next read gets its percentage from one read at its end', async ($, on) => {
+  const childRoot = '/work/other'
+  const childTranscript = `${HOME}/.claude/projects/-work-other/${CHILD}.jsonl`
+  const w = world(on, {
+    context: { tokens: 1000, window: 1000000, percent: 1 },
+    files: {
+      [transcript()]: `${USER}\n`,
+      [`${DIR}/${CHILD}.json`]: JSON.stringify({ v: 1, parent: SID, session: CHILD, pid: 777, startedAt: 0, root: childRoot, cwd: childRoot, interactive: false }),
+      [childTranscript]: `${USER}\n${asst('m1', 30000, 500)}\n`,
+      [`${HOME}/.claude/sessions/777.json`]: JSON.stringify({ pid: 777, sessionId: CHILD, name: 'helper-run', nameSource: 'user' }),
+    },
+  })
+  const t0 = w.clock.now()
+  w.files.set(`${DIR}/${CHILD}.json`, w.files.get(`${DIR}/${CHILD}.json`)!.replace('"startedAt":0', `"startedAt":${t0}`))
+  on('ui.render', ($2: any, e: any) => { const { Text } = $2.ui.resolve(e); return <Text key="engine">engine hint</Text> })
+  await start($)
+  await $.command.run(cmd('agents on'))
+  await w.clock.advance(5000)
+  await settle()
+  let ui = await $.ui.mount(HINT as never)
+  expect((await ourRows(ui as never))[1]).toMatch(/^ {2}helper-run holds 31k .*running/)
+  await ui.unmount()
+  // Its mod writes its file after its first response, and it ends a few seconds later, well inside the minute.
+  w.files.set(`${HOME}/.claude/fuel-gauge-mod/headless/${CHILD}.json`, JSON.stringify({
+    writer: 'mod', session_id: CHILD, context_window_size: 1000000, used_percentage: 3,
+    compaction_window_size: 400000, compaction_threshold: 367000, compaction_window_source: 'setting',
+  }))
+  w.files.delete(`${HOME}/.claude/sessions/777.json`)
+  await w.clock.advance(5000)
+  await settle()
+  ui = await $.ui.mount(HINT as never)
+  expect((await ourRows(ui as never))[1]).toMatch(/^ {2}helper-run 8% of 400k .*done/)
+  await ui.unmount()
+})
+
+test('a child already ended when first seen reads its window once', async ($, on) => {
+  const childRoot = '/work/other'
+  const childTranscript = `${HOME}/.claude/projects/-work-other/${CHILD}.jsonl`
+  const w = world(on, {
+    context: { tokens: 1000, window: 1000000, percent: 1 },
+    files: {
+      [transcript()]: `${USER}\n`,
+      [`${DIR}/${CHILD}.json`]: JSON.stringify({ v: 1, parent: SID, session: CHILD, pid: 777, startedAt: 0, root: childRoot, cwd: childRoot, interactive: false }),
+      [childTranscript]: `${USER}\n${asst('m1', 30000, 500)}\n`,
+      [`${HOME}/.claude/fuel-gauge-mod/headless/${CHILD}.json`]: JSON.stringify({
+        writer: 'mod', session_id: CHILD, context_window_size: 1000000, used_percentage: 3,
+        compaction_window_size: 400000, compaction_threshold: 367000, compaction_window_source: 'setting',
+      }),
+    },
+  })
+  const t0 = w.clock.now()
+  w.files.set(`${DIR}/${CHILD}.json`, w.files.get(`${DIR}/${CHILD}.json`)!.replace('"startedAt":0', `"startedAt":${t0}`))
+  on('ui.render', ($2: any, e: any) => { const { Text } = $2.ui.resolve(e); return <Text key="engine">engine hint</Text> })
+  await start($)
+  await $.command.run(cmd('agents on'))
+  await w.clock.advance(5000)
+  await settle()
+  const text = ((await $.command.run(cmd('agents'))) as { text: string }).text
+  expect(text).toMatch(/^ {2}claude -p 8% of 400k .*done/)
 })
 
 test('a child under another configuration folder reads running while its process record is there, done once it goes (MC-8313)', async ($, on) => {
@@ -325,7 +495,7 @@ test('a child under another configuration folder reads running while its process
   await settle()
   ui = await $.ui.mount(HINT as never)
   rows = await ourRows(ui as never)
-  expect(rows[1]).toBe('  other-config held  31k  wrote 500  haiku·low  done 2m')
+  expect(rows[1]).toBe('  other-config held 31k  wrote 500  haiku·low  done 2m')
   await ui.unmount()
 })
 
@@ -469,6 +639,15 @@ describe('linked desktop sessions, pure', () => {
     expect(children.cliSessionOf({ sessionId: PARENT_HOST, cliSessionId: '../x' }, PARENT_HOST)).toBeUndefined()
   })
 
+  test('a parent between processes is found by the transcript of its last answer', () => {
+    const between = { sessionId: PARENT_HOST, lastAssistantCliSessionId: PARENT, title: 'Orchestrator' }
+    expect(children.cliSessionOf(between, PARENT_HOST)).toBe(PARENT)
+    expect(children.cliSessionOf({ ...between, cliSessionId: SID }, PARENT_HOST)).toBe(SID)
+    expect(children.cliSessionOf({ ...between, cliSessionId: '' }, PARENT_HOST)).toBe(PARENT)
+    expect(children.cliSessionOf({ ...between, lastAssistantCliSessionId: '../x' }, PARENT_HOST)).toBeUndefined()
+    expect(children.cliSessionOf(between, CHILD_HOST)).toBeUndefined()
+  })
+
   test('a record names its parent by transcript id, or by app id when both carry one', () => {
     const rec = children.parseRecord({ v: 1, parent: 'old0000-transcript', session: CHILD, startedAt: 0, root: '/a', cwd: '/a', parentHost: PARENT_HOST })!
     expect(rec.parentHost).toBe(PARENT_HOST)
@@ -488,6 +667,16 @@ test('a linked session the desktop app started writes a record naming its parent
   const rec = JSON.parse(w.files.get(`${DIR}/${SID}.json`)!)
   expect(rec).toMatchObject({ v: 1, parent: PARENT, parentHost: PARENT_HOST, session: SID, pid: 4242, root: ROOT })
   expect(w.reads).toContain(`${APP}/${CHILD_HOST}.json`)
+})
+
+test('a linked session whose parent is between processes names it by its last answer\'s transcript', async ($, on) => {
+  const between = JSON.stringify({ sessionId: PARENT_HOST, lastAssistantCliSessionId: PARENT, title: 'Orchestrator' })
+  const w = world(on, {
+    env: DESKTOP,
+    files: { [`${HOME}/.claude/sessions/4242.json`]: ownProcess(), [`${APP}/${CHILD_HOST}.json`]: linked(), [`${APP}/${PARENT_HOST}.json`]: between },
+  })
+  await start($)
+  expect(JSON.parse(w.files.get(`${DIR}/${SID}.json`)!)).toMatchObject({ parent: PARENT, parentHost: PARENT_HOST, session: SID })
 })
 
 test('a side chat the user forked writes no record', async ($, on) => {

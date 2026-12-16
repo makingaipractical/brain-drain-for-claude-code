@@ -191,7 +191,7 @@ BRAIN_DRAIN_NOTIFY='{"context":[30,35],"5h":[80],"text":{"context:35":"stop and 
 ## Install
 
 Requires Claude Code v2.1.287 or later (the first version with mods). This version is tested with
-v2.1.340 on macOS; older versions of Claude Code are not tested with it. Version 0.2 also ran with
+v2.1.348 on macOS; older versions of Claude Code are not tested with it. Version 0.2 also ran with
 v2.1.301 on Linux (Ubuntu 24.04, arm64, in a dev container). Windows untested.
 
 ```
@@ -240,7 +240,10 @@ with your Claude Code version.
 | `/drain warn <seconds>` | Lead time of the expiry notice (default 60; 0 turns it off) |
 | `/drain sound on\|off` | A short chime with the expiry notice (off by default) |
 | `/drain notify ...` | The notice to Claude, above; `/drain notify` shows its settings, `/drain notify refresh <min>\|off` its timed refresh |
-| `/drain agents on\|off` | A row under the gauge for each subagent that is working or ended a short while ago, with its context and output. In a terminal, Claude Code's agent panel under the prompt lists the running ones, so they go by name and size on the total line and only workflow and ended agents get rows; in the desktop app and the VS Code panel every running agent has a row. A finished agent's row leaves a minute after it ended; a failed, stopped or idle one, and one whose state is not known, after five quiet minutes; the total line keeps counting them and `/drain agents` lists them too. Each row ends with the agent's state as Claude Code reports it: `running`, `idle`, `done`, `failed` or `stopped`. The mod gets no state for a workflow's agents, so theirs read `running` while the agent's transcript was written in the last 30 seconds, `done` once it ends on the agent's answer, and nothing in between. Also rows for Claude Code processes the session started from a Bash call, each announced by its own copy of the mod in `~/.claude/fuel-gauge/children/` (a launcher that clears the environment names the parent in `BRAIN_DRAIN_PARENT`), and the linked sessions the Claude desktop app started from it. One whose transcript cannot be found reads `no transcript` after two minutes (on by default) |
+| `/drain agents on\|off` | A row under the gauge for each subagent that is working or ended a short while ago: its name, the share of its own context window it fills (`34% of 400k`) and its output. A session this one started is measured against its own window, read from the file its own copy of the mod writes; a subagent on this session's model against this session's window, and one on another model against the window a session on that model last had in the last 14 days, under the same configuration folder and with its window settled the same way (both assumed: Claude Code gives a mod no subagent's own window); otherwise the row gives its context in tokens (`holds 134k`). In a terminal, Claude Code's agent panel under the prompt lists the running and idle ones, so they go by name and size on the total line and only workflow and ended agents get rows; in the desktop app and the VS Code panel every running agent has a row once the block is unfolded. At most five rows show; more are counted as `+N more` on the total line. A finished agent's row leaves a minute after it ended; a failed, stopped or idle one, and one whose state is not known, after five quiet minutes; the total line keeps counting them and `/drain agents` lists them too. Each row ends with the agent's state as Claude Code reports it: `running`, `idle`, `done`, `failed` or `stopped`. The mod gets no state for a workflow's agents, so theirs read `running` while the agent's transcript was written in the last 30 seconds, `done` once it ends on the agent's answer, and nothing in between. Also rows for Claude Code processes the session started from a Bash call, each announced by its own copy of the mod in `~/.claude/fuel-gauge/children/` (a launcher that clears the environment names the parent in `BRAIN_DRAIN_PARENT`), and the linked sessions the Claude desktop app started from it. One whose transcript cannot be found reads `no transcript` after two minutes (on by default) |
+| `/drain agents fold\|unfold` | In the band above the prompt the agents fold to their total line (the default). Press that line to show the rows and again to fold them; the circled arrow ➲ beside it opens them in a pane. The command does the same where a surface draws no button |
+| `/drain agents` | The agents in a pane, ended ones too (up to twenty); as text where no pane can open. Two views, with a switch on the first line: **lanes**, who ran when on one clock, with a mark where each agent started and one where it ended; and **list**, two lines per agent with how full it is as a slim bar and a percentage of its window, the tool it is in or how long it ran, what it processed and wrote, and its requests. The pane opens on the view last used. While it is open the band shows no agents; `↩ back to the band` closes it and shows the rows in the band again. It asks the Claude desktop app for its small pane, which lists the running agents alone; the app decides whether to give it |
+| `/drain agents lanes\|list` | Opens the pane on that view; where it opens small, expand it to see the view |
 | `/drain help` | The full list |
 
 Styles:
@@ -277,8 +280,8 @@ for Claude Code's status line, so you can keep your own.
   identity only; the login itself is never read). It checks only whether one of the four
   credential variables above is set; their values are never read into a file or a note. It reads
   `CLAUDE_AUTOCOMPACT_PCT_OVERRIDE` to know where the session compacts, and asks Claude Code for the
-  session's context breakdown (`$.session.usage({ breakdown: 'summary' })`) at each session start
-  (a /clear included) and otherwise at most once a minute.
+  session's context breakdown (`$.session.usage({ breakdown: 'summary' })`) and its model's id at each
+  session start (a /clear included) and otherwise at most once a minute.
   It reads `BRAIN_DRAIN_TOKEN_LAUNCH`, a mark that holds `1` and no secret. Set it when you start Claude
   Code on a long-lived token (`CLAUDE_CODE_OAUTH_TOKEN`) and name its account in the two host
   variables.
@@ -286,7 +289,11 @@ for Claude Code's status line, so you can keep your own.
   once, keeping those that name the current session; then the transcripts of the sessions they
   announce, and, for a record that gives a process id, Claude Code's own record of that process, `sessions/<pid>.json` under the
   configuration folder the record names, else under `~/.claude` (never the `.key` file beside it).
-  A child that is waiting at its prompt (that record says `idle`) reads `idle`.
+  A child that is waiting at its prompt (that record says `idle`) reads `idle`. To measure each
+  such session against its own window, it reads the gauge file that session's own copy of the mod
+  writes, `<session id>.json` in `~/.claude/fuel-gauge/`, `~/.claude/fuel-gauge-mod/` or
+  `~/.claude/fuel-gauge-mod/headless/`, at most once a minute while the session runs, and once
+  more after it has ended.
 - In a session the Claude desktop app started (`CLAUDE_CODE_ENTRYPOINT=claude-desktop`), it reads
   Claude Code's record of its own process, `sessions/<pid>.json`, for the app's id of the session
   (`hostSessionId`). A session started from another one with the app's linked sessions then reads
@@ -294,7 +301,8 @@ for Claude Code's status line, so you can keep your own.
   down in `~/Library/Application Support/Claude/claude-code-sessions/` (listing the folders there
   to find it), and takes only `sessionId`
   (to check the record is the right one), `spawnedFrom` (which session started it) and, from the
-  parent's record, `cliSessionId` (its transcript id). A side chat you forked is not counted as a
+  parent's record, `cliSessionId` (its transcript id) or, where the app has cleared that,
+  `lastAssistantCliSessionId` (the transcript of its last answer). A side chat you forked is not counted as a
   started session. These are the app's own records, read as they were in desktop app 18.19841.1
   with Claude Code 2.1.334; if they change, linked sessions simply show no rows. Before any of them
   is opened, the session's own folders go through the legal rule below.
@@ -305,7 +313,8 @@ for Claude Code's status line, so you can keep your own.
   from its `CLAUDE_CONFIG_DIR`, when one is set. It opens no file there. A folder on a drive under
   `/Volumes` (macOS) counts as marked and is not listed.
 - Writes: one file per session and `account_ttl.json`, in the folder described above, plus its
-  own saved data in Claude Code's plugin storage. Each session file names the account its 5-hour
+  own saved data in Claude Code's plugin storage (among it, the context window each model's sessions
+  were given, with no session named). Each session file names the account its 5-hour
   and weekly figures belong to (`account_uuid`, `account_email`), or `null` where that is not
   certain, as after a `/login` to another account on the same folder (`account_source: changed`)
   or in a session started on a credential of its own (`account_source: credential`), or one that

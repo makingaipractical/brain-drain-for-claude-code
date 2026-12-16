@@ -5,7 +5,8 @@ import * as agentBars from './agents.ts'
 import * as children from './children.ts'
 import * as core from './core.ts'
 import * as notify from './notify.ts'
-import type { DrainAgent, DrainAgents, DrainMeta, DrainMiss, DrainNotify, DrainPrefs, DrainReading } from '../types'
+import * as paneViews from './pane.tsx'
+import type { DrainAgent, DrainAgents, DrainMeta, DrainMiss, DrainModelWindow, DrainNotify, DrainPrefs, DrainReading } from '../types'
 
 // Brain Drain, the mod: the data source for the VS Code extension (the bridge's
 // session file) and a coloured line under the prompt (or above it, by choice). Never calls a model,
@@ -19,6 +20,8 @@ const drafting = atom({ plugin: 'brain-drain', key: 'drafting' } as const, false
 const turns = atom({ plugin: 'brain-drain', key: 'turns' } as const, null)
 const meta = atom({ plugin: 'brain-drain', key: 'meta' } as const, null)
 const agents = atom({ plugin: 'brain-drain', key: 'agents' } as const, null)
+const agentsView = atom({ plugin: 'brain-drain', key: 'agentsView' } as const, null)
+const modelWindows = atom({ plugin: 'brain-drain', key: 'modelWindows' } as const, null)
 
 const DEFAULT_PREFS: DrainPrefs = { style: core.DEFAULT_STYLE, place: 'below', warnSeconds: 60, sound: false, agents: true, notify: notify.DEFAULT_NOTIFY }
 const CHIME = 'assets/chime.wav'
@@ -39,6 +42,7 @@ async function loadPrefs($: $): Promise<DrainPrefs> {
   // Until 0.4 the rows were off and every saved change stored `agents: false` with the rest,
   // so a stored value counts only when the user chose it with /drain agents on|off.
   p.agents = stored?.agentsChosen === true ? stored.agents === true : DEFAULT_PREFS.agents
+  if (p.agentsPaneView !== 'lanes' && p.agentsPaneView !== 'list') delete p.agentsPaneView
   p.notify = notify.sanitize(notify.chosen(stored?.notify))
   return p
 }
@@ -61,7 +65,8 @@ async function getPrefs($: $): Promise<DrainPrefs> {
 async function setPrefs($: $, change: Partial<DrainPrefs>, notifySet?: Record<string, unknown>): Promise<DrainPrefs> {
   const next = { ...(await getPrefs($)), ...change }
   await update($, prefs, () => next)
-  const { notify: _, ...rest } = next
+  // Over what the store holds now, not over this session's copy: another session may have changed the rest since.
+  const { notify: _, ...rest } = { ...(await loadPrefs($)), ...change }
   const set = notifySet ?? (await storedNotify($))
   await $.store.set('prefs', set ? { ...rest, notify: set } : rest)
   return next
@@ -445,15 +450,22 @@ async function dropTurn($: $, turnId: string): Promise<void> {
   await update($, turns, t => (t ?? []).filter(id => id !== turnId))
 }
 
-// ---------------------------------------------------------------- subagent token bars (prototype)
+// ---------------------------------------------------------------- the agent rows
 
 // Read on a timer, never while drawing: the rows draw from `agents` in $.state.
 const AGENT_REFRESH_MS = 5000
 /** Each `tail` answers at most 4 MiB; a long addition catches up over several reads. */
 const READS_PER_FILE = 8
-const WHOLE_READ_MAX = 16 * 1024 * 1024
+/**
+ * The largest file a first read takes whole: `$.fs.read` rejects an answer over
+ * 4 MiB. Until 10 December 2026 this was 16 MiB, so a first read of an agent
+ * transcript between 4 and 16 MiB was refused on every refresh and its row never
+ * had a figure (seen live on Claude Code 2.1.341, MC-9961). A larger file is read
+ * in `tail` chunks instead.
+ */
+const WHOLE_READ_MAX = 4 * 1024 * 1024
 
-type Tracked = { acc: agentBars.Acc; label?: string; detail?: string; finished?: boolean; foreground?: boolean }
+type Tracked = { acc: agentBars.Acc; label?: string; named?: boolean; detail?: string; finished?: boolean; foreground?: boolean }
 let agentDir: string | undefined
 let tracked = new Map<string, Tracked>()
 let agentBusy = false
@@ -503,8 +515,19 @@ async function readNew($: $, path: string, t: Tracked, size: number): Promise<vo
     }
   }
   if (size > WHOLE_READ_MAX) return
+  // A size that holds across the read is the text's length in bytes, so the bytes need not be counted again.
+  const sizeNow = async () => {
+    try {
+      return (await $.fs.stat(path)).size
+    } catch {
+      return undefined
+    }
+  }
+  const before = await sizeNow()
+  const text = (await $.fs.read(path)) as string
+  const after = await sizeNow()
   const acc = agentBars.newAcc()
-  agentBars.feed(acc, (await $.fs.read(path)) as string)
+  agentBars.feed(acc, text, false, before !== undefined && before === after ? after : undefined)
   t.acc = acc
 }
 
@@ -525,6 +548,11 @@ async function setAgents($: $, next: DrainAgents): Promise<void> {
   lastAgentSig = sig
   await update($, agents, () => next)
   $.ui.invalidate('ui.render')
+}
+
+/** What the pane's views draw beside a row's figures: where the lane starts, the fullest it got, the tool it is in. */
+function paneFields(a: agentBars.Acc): Pick<DrainAgent, 'firstMs' | 'peak' | 'tool' | 'inTool'> {
+  return { ...(a.firstMs === undefined ? {} : { firstMs: a.firstMs }), peak: a.peak, ...(a.tool === undefined ? {} : { tool: a.tool }), ...(a.open.length > 0 ? { inTool: true } : {}) }
 }
 
 async function refreshAgents($: $): Promise<void> {
@@ -559,7 +587,8 @@ async function refreshAgents($: $): Promise<void> {
       if (sidecar !== undefined) {
         t.label ??= agentBars.labelFrom(sidecar, id)
         t.detail ??= agentBars.detailFrom(sidecar)
-        const s = sidecar as { finished?: unknown; requestShape?: unknown }
+        const s = sidecar as { finished?: unknown; requestShape?: unknown; name?: unknown }
+        if (typeof s.name === 'string' && s.name) t.named = true
         if (s.finished === true) t.finished = true
         // Not in the types either; Claude Code writes it from the agent's start (MC-7035).
         if (s.requestShape === 'foreground') t.foreground = true
@@ -581,6 +610,8 @@ async function refreshAgents($: $): Promise<void> {
       ...(t.finished || (f.path.includes('/workflows/') && a.ended) ? { finished: true } : {}),
       ...(f.path.includes('/workflows/') ? { workflow: true } : {}),
       ...(t.foreground ? { foreground: true } : {}),
+      ...(t.named ? { named: true } : {}),
+      ...paneFields(a),
     })
   }
   try {
@@ -589,11 +620,13 @@ async function refreshAgents($: $): Promise<void> {
     $.ui.log(`brain-drain: child processes: ${String(err)}`, { to: 'debug' })
   }
   await setAgents($, { dir, agents: list })
+  // Run times, "done 5s ago" and a lane's end move with the clock though no figure changed.
+  if (list.length > 0 && (await paneIsOpen($))) $.ui.invalidate('ui.render')
 }
 
 // ---------------------------------------------------------------- Claude Code processes this session started
 
-type ChildTracked = Tracked & { rec: children.ChildRecord; transcript?: string; name?: string; endedMs?: number; idle?: boolean }
+type ChildTracked = Tracked & { rec: children.ChildRecord; transcript?: string; name?: string; endedMs?: number; idle?: boolean; window?: number; windowReadMs?: number; windowReadEnded?: boolean; seenAlive?: boolean; goneMs?: number }
 let childTracked = new Map<string, ChildTracked>()
 /** Records that name another session, or sit in a legal folder: not read again this session. */
 let childIgnored = new Set<string>()
@@ -867,7 +900,7 @@ async function childAgents($: $, m: DrainMeta, list: DrainAgent[]): Promise<void
         if (age >= children.TRANSCRIPT_GRACE_MS && age < children.UNSEEN_ROW_MS) {
           list.push({
             id: c.rec.session, label: children.childLabel(c.rec, c.name), tokens: 0, output: 0, requests: 0,
-            mtimeMs: c.rec.startedAt, process: true, status: 'unseen', runS: age / 1000,
+            mtimeMs: c.rec.startedAt, firstMs: c.rec.startedAt, process: true, status: 'unseen', runS: age / 1000,
           })
         }
         continue
@@ -884,20 +917,63 @@ async function childAgents($: $, m: DrainMeta, list: DrainAgent[]): Promise<void
       const live = await childAlive($, m.home, c.rec.pid, c.rec)
       if (live.name) c.name = live.name
       c.idle = live.idle === true
-      if (!live.alive) c.endedMs = Math.max(st.mtimeMs, c.rec.startedAt)
+      if (live.alive) c.seenAlive = true
+      if (!live.alive) {
+        c.endedMs = Math.max(st.mtimeMs, c.rec.startedAt)
+        // Seen running, then gone: its done row keeps its minute from now, not from a last write long past.
+        // One already gone at first sight (a reload, a /clear) gets none, so old rows do not come back.
+        if (c.seenAlive) c.goneMs = now
+      }
     }
     const status = c.rec.pid === undefined ? undefined : c.endedMs !== undefined ? 'completed' : c.idle ? 'idle' : 'running'
+    // While it runs, every minute; once it has ended, one read more, so a child that ended inside the minute,
+    // or had ended before it was first seen, still gets the window its mod wrote.
+    if (c.endedMs === undefined
+      ? c.windowReadMs === undefined || now - c.windowReadMs >= CHILD_WINDOW_EVERY_MS
+      : !c.windowReadEnded) {
+      c.windowReadMs = now
+      if (c.endedMs !== undefined) c.windowReadEnded = true
+      c.window = (await childWindow($, m.home, c.rec.session)) ?? c.window
+    }
     const a = c.acc
     // A live process is listed from its start; its figures read '–' until its first response ends.
     if (a.requests === 0 && status !== 'running' && status !== 'idle') continue
     list.push({
       id: c.rec.session, label: children.childLabel(c.rec, c.name), tokens: a.tokens, output: a.output, context: a.context,
       requests: a.requests, model: a.model, effort: a.effort, mtimeMs: st.mtimeMs, process: true,
-      ...(status === undefined ? {} : { status }),
-      runS: ((c.endedMs ?? (status === 'running' || status === 'idle' ? now : st.mtimeMs)) - c.rec.startedAt) / 1000,
+      ...(status === undefined ? {} : { status }), ...(c.window === undefined ? {} : { window: c.window }), ...(c.goneMs === undefined ? {} : { endedMs: c.goneMs }),
+      ...paneFields(a), firstMs: c.rec.startedAt,
+      // Seen to end, it ran until then; ended at first sight, until its transcript's last write, the best known.
+      runS: ((c.goneMs ?? c.endedMs ?? (status === 'running' || status === 'idle' ? now : st.mtimeMs)) - c.rec.startedAt) / 1000,
     })
   }
   if (stale.length > 0) await $.process.run(['rm', '-f', ...stale], { timeoutMs: 5000 }).catch(() => undefined)
+}
+
+/** A started session's window is read again this often while it runs (its compaction settings rarely change), and once after it ends. */
+const CHILD_WINDOW_EVERY_MS = 60_000
+/**
+ * Where a started session's own mod writes its gauge file: the shadow folder, the headless one, or the
+ * gauge's folder. The shadow folder comes first: while the VS Code extension's bridge is the status line,
+ * the gauge's folder holds the bridge's file, which names only the model's window.
+ */
+const CHILD_GAUGE_DIRS = ['.claude/fuel-gauge-mod', core.HEADLESS_DIR, '.claude/fuel-gauge']
+
+/**
+ * The window a started session's context is measured against, as its own gauge
+ * reads it: from the file its mod writes, the compaction point or window where
+ * that is smaller than the model's window, else the model's (core.measuredAgainst,
+ * the main gauge's own rule). Undefined while no file carries a window: its row
+ * then gives its size in tokens.
+ */
+async function childWindow($: $, home: string, session: string): Promise<number | undefined> {
+  for (const dir of CHILD_GAUGE_DIRS) {
+    const f = await readJson($, `${home}/${dir}/${session}.json`)
+    if (typeof f !== 'object' || f === null) continue
+    const w = core.windowFromFile(f as Record<string, unknown>)
+    if (w !== undefined) return w
+  }
+  return undefined
 }
 
 /** One refresh at a time; a tick that finds one running skips. */
@@ -1383,13 +1459,27 @@ async function runCommand($: $, args: string): Promise<string> {
         else await clearAgents($)
         $.ui.invalidate('ui.render')
         return v === 'on'
-          ? 'Subagent rows on: under the gauge, one row for each subagent that is working, and for each that ended a short while ago, plus Claude Code processes this session started from a Bash call (with how long they ran). In a terminal, Claude Code\'s own agent panel under the prompt already lists a running subagent, so there it gets no row; its name and size go on the total line. In the desktop app and the VS Code panel every running subagent has its row, at the top. "holds" (or "held") is the agent\'s context, its latest request\'s input + cache write + cache read + output, close to the figure Claude Code reports when it finishes; "wrote" is all its output. The total line\'s "tokens processed" sums every request, so a cache re-read counts each time. With two rows or more, the bars compare their sizes against the largest. A finished agent\'s row leaves a minute after it ended; a failed, stopped or idle one, and one whose state is not known, after five quiet minutes; the total line still counts it, and /drain agents lists it too. Each row ends with running, idle, done, failed or stopped, as Claude Code reports the agent. Claude Code reports nothing for a workflow\'s agents: theirs read running while their transcript was written in the last 30 seconds, done once it ends on the agent\'s answer, and no word in between.'
-          : 'Subagent bars off.'
+          ? 'Subagent rows on: under the gauge, one row for each subagent that is working, and for each that ended a short while ago, plus Claude Code processes this session started from a Bash call (with how long they ran). In a terminal, Claude Code\'s own agent panel under the prompt already lists a running or idle subagent, so there it gets no row; its name and size go on the total line. In the desktop app and the VS Code panel every running subagent has its row, at the top, once the block is unfolded. At most five rows show; more are counted as +N more on the total line. Each row gives the share of its own context window the agent fills, "34% of 400k", measured as the gauge measures its session: a session this one started against its own window, read from the file its own copy of the mod writes; a subagent on this session\'s model against this session\'s window, and one on another model against the window a session on that model last had in the last 14 days, under the same configuration folder. Where no window is known the row gives the context in tokens, "holds 134k" (or "held"). The context is the agent\'s latest request\'s input + cache write + cache read + output, close to the figure Claude Code reports when it finishes; "wrote" is all its output; the model shows only where it is not this session\'s. The total line\'s "tokens processed" sums every request, so a cache re-read counts each time. A finished agent\'s row leaves a minute after it ended; a failed, stopped or idle one, and one whose state is not known, after five quiet minutes; the total line still counts it, and /drain agents lists it too. Each row ends with running, idle, done, failed or stopped, as Claude Code reports the agent. Claude Code reports nothing for a workflow\'s agents: theirs read running while their transcript was written in the last 30 seconds, done once it ends on the agent\'s answer, and no word in between. ' + FOLD_HELP
+          : 'Subagent rows off.'
       }
-      if (v !== '') return 'Use /drain agents on, /drain agents off, or /drain agents to list them.'
-      if (!(await getPrefs($)).agents) return 'Subagent bars are off. /drain agents on turns them on.'
+      if (v === 'fold' || v === 'unfold') {
+        await setFolded($, v === 'fold')
+        return v === 'fold'
+          ? 'Agent rows folded: the band shows their total line alone. Press it, or /drain agents unfold, to show them.'
+          : 'Agent rows unfolded in the band. Press their total line, or /drain agents fold, to fold them.'
+      }
+      // The pane's switch as a command, for a surface that draws no button.
+      const isView = v === 'lanes' || v === 'list'
+      if (v !== '' && !isView) return 'Use /drain agents on, /drain agents off, /drain agents fold, /drain agents unfold, /drain agents lanes, /drain agents list, or /drain agents to open them in a pane.'
+      if (isView) await pickPaneView($, v)
+      if (!(await getPrefs($)).agents) return 'Subagent rows are off. /drain agents on turns them on.'
       await refreshAgentsOnce($)
-      return agentBars.agentText((await read($, agents))?.agents ?? [], await $.clock.now())
+      const list = agentBars.agentText((await read($, agents))?.agents ?? [], await $.clock.now(), await rowOpts($, await read($, reading)))
+      // The pane is the full list; where no surface places it (a -p run, a surface without panes), the list comes as text.
+      const pane = await openAgentsPane($).catch((err: unknown) => ({ placed: false, reason: String(err) }))
+      return pane.placed
+        ? `The agents are open in a pane, Brain Drain · agents. Where it opens small, expand it for lanes or a list. The ${BACK_TEXT} button there closes it and shows the rows in the band again.`
+        : list
     }
     case 'notify':
       return notifyCommand($, args.trim().slice(first.length))
@@ -1567,16 +1657,44 @@ async function readCompaction($: $, force = false): Promise<void> {
   if (!force && compactionReadMs !== undefined && now - compactionReadMs < COMPACTION_EVERY_MS) return
   compactionReadMs = now
   let next: DrainReading['compaction']
+  let model: string | undefined
   try {
     // The breakdown's threshold never carries CLAUDE_AUTOCOMPACT_PCT_OVERRIDE (MC-9217),
     // so the mod reads it here, beside the window, and works out the real point itself.
     const override = await $.env.get('CLAUDE_AUTOCOMPACT_PCT_OVERRIDE').catch(() => undefined)
     next = core.compactionFrom((await $.session.usage({ breakdown: 'summary' })).context.breakdown, override)
+    model = await $.session.model().catch(() => undefined)
   } catch (err) {
     $.ui.log(`brain-drain: compaction window: ${String(err)}`, { to: 'debug' })
     return
   }
-  await patchReading($, r => (core.sameCompaction(r.compaction, next) ? r : { ...r, compaction: next }))
+  const r = await patchReading($, r => (core.sameCompaction(r.compaction, next) ? r : { ...r, compaction: next }))
+  await keepModelWindow($, core.modelWindow(model, r, now / 1000)).catch(err => $.ui.log(`brain-drain: model windows: ${String(err)}`, { to: 'debug' }))
+}
+
+/**
+ * Keeps what this session's model was given, for the agent rows of sessions on another
+ * model, and takes in what theirs kept (MC-10564). Written when it changed or is a day
+ * old, without the records past their age. Two sessions writing at once can lose one
+ * record; its session writes it again at its next read, a minute later.
+ */
+async function keepModelWindow($: $, own: DrainModelWindow | undefined): Promise<void> {
+  const now = await nowS($)
+  const stored = await $.store.get(core.MODEL_WINDOWS_KEY)
+  const kept = new Map<string, DrainModelWindow>()
+  for (const v of typeof stored === 'object' && stored !== null ? Object.values(stored) : []) {
+    const w = core.asModelWindow(v)
+    if (w && now - w.at <= core.MODEL_WINDOW_MAX_AGE_S) kept.set(core.modelWindowKey(w), w)
+  }
+  if (own) {
+    const key = core.modelWindowKey(own)
+    const was = kept.get(key)
+    if (!was || own.at - was.at >= 86400 || was.window !== own.window || was.compaction !== own.compaction || was.full !== own.full) {
+      kept.set(key, own)
+      await $.store.set(core.MODEL_WINDOWS_KEY, Object.fromEntries(kept))
+    }
+  }
+  await update($, modelWindows, () => [...kept.values()])
 }
 
 function applyContext(r: DrainReading, c: { tokens?: number; window: number; percent?: number }): DrainReading {
@@ -1813,15 +1931,67 @@ export const register: Register = on => {
     const p = await read($, prefs)
     // The desktop app and the VS Code panel raise no hint line, so the band is their only place.
     if ((p?.place ?? 'below') !== 'above' && !bandOnly(e.surface)) return others
-    const rows = await gaugeRows($, p, e.props.bodyColumns, e.surface).catch(() => undefined)
-    if (!rows) return others
-    const { Box, Text } = $.ui.resolve(e)
+    // The agent block's last line carries two buttons after it: the fold mark takes the indent's place, the pane button two cells.
+    const parts = await gaugeParts($, p, e.props.bodyColumns, e.surface, PANE_BUTTON_CELLS).catch(() => undefined)
+    if (!parts) return others
+    const { Box, Text, Button } = $.ui.resolve(e)
+    const count = parts.agents[parts.agents.length - 1]
+    // Only a pane the engine still lists folds the band: it may have closed by any route (its mark, Escape,
+    // an unload), and a /clear empties this session's state while the pane stays up.
+    // While the pane is open the agents are read there, so the band draws none of them, nor their total (MC-10448).
+    const isPaneOpen = await paneIsOpen($)
+    const isFolded = bandFolded(p, isPaneOpen, await read($, agentsView))
     return (
       <Box flexDirection="column">
-        {drawRows(Text, rows)}
+        {drawRows(Text, parts.gauge)}
+        {isFolded ? [] : drawRows(Text, parts.agents.slice(0, -1), 'agent')}
+        {count && !isPaneOpen && (
+          <Box key="agents-line" flexDirection="row">
+            <Button key={FOLD_KEY} plain label={isFolded ? 'Show the agents' : 'Fold the agents'} onPress={() => setFolded($, !isFolded)}>
+              <Text wrap="truncate-end">
+                <Text dimColor>{isFolded ? FOLDED_MARK : OPEN_MARK}</Text>
+                {drawSegs(Text, count.slice(1))}
+              </Text>
+            </Button>
+            <Text> </Text>
+            <Button key={PANE_KEY} plain label="Open the agents in a pane" onPress={() => openAgentsPane($)}>
+              {PANE_MARK}
+            </Button>
+          </Box>
+        )}
         {others}
       </Box>
     )
+  })
+
+  // The agents' pane closed by the surface's own close mark, the band goes back to the person's kept fold choice.
+  // The band leaves its agents out only while the engine lists the pane open; this redraws it at once.
+  on('ui.close', async ($, e, next) => {
+    const out = await next(e)
+    if (e.id === AGENTS_PANE) $.ui.invalidate('ui.render')
+    return out
+  })
+
+  // The agents' pane (MC-9459): the agents in full, ended ones too, and a button that closes it and shows the rows in the band again.
+  on('ui.render', { component: 'Pane', requestId: AGENTS_PANE }, async ($, e) => {
+    const els = $.ui.resolve(e)
+    const p = await read($, prefs)
+    const r = await read($, reading)
+    const ctx = r ? core.makeView(r, await nowS($), false).ctx : undefined
+    const model: paneViews.PaneModel = {
+      agents: p?.agents ? (await read($, agents))?.agents ?? [] : [],
+      nowMs: await $.clock.now(),
+      cols: e.props.bodyColumns,
+      surface: e.surface,
+      opts: await rowOpts($, r),
+      ...(ctx?.pct === undefined || ctx.unknown || ctx.implausible ? {} : { session: { pct: Math.round(ctx.pct), ...(ctx.window ? { window: ctx.window } : {}) } }),
+      empty: p?.agents === false ? 'Subagent rows are off. /drain agents on turns them on.' : 'No subagents in this session yet.',
+    }
+    // The desktop app's small seat: nothing to press there, since a click may not reach it (2.1.346 types).
+    if (e.props.placement === 'widget') return paneViews.drawSmall(els, model)
+    return paneViews.drawFull(els, model, {
+      view: p?.agentsPaneView ?? 'lanes', pick: v => pickPaneView($, v), back: () => foldBack($), backText: BACK_TEXT, backKey: BACK_KEY,
+    })
   })
 
   // Below the prompt: the gauge takes the hint line's place and the engine's
@@ -1846,29 +2016,138 @@ export const register: Register = on => {
 
 /** The rows to draw, or undefined to draw nothing. Callers swallow a throw (a state read refused mid-unload) and pass the other rows through. */
 async function gaugeRows($: $, p: DrainPrefs | null, cols: number | undefined, surface: string): Promise<core.Row[] | undefined> {
+  const parts = await gaugeParts($, p, cols, surface)
+  return parts && [...parts.gauge, ...parts.agents]
+}
+
+/**
+ * The gauge's rows and the agent block's apart, the block's total line last.
+ * `reserve`: cells the band keeps free after the total line for its buttons.
+ */
+async function gaugeParts($: $, p: DrainPrefs | null, cols: number | undefined, surface: string, reserve = 0): Promise<{ gauge: core.Row[]; agents: core.Row[] } | undefined> {
   const style = p?.style ?? core.DEFAULT_STYLE
   if (!core.isBandStyle(style)) return undefined
   const r = await read($, reading)
   if (!r) return undefined
   const view = core.makeView(r, await nowS($), await read($, drafting))
-  const rows = core.renderRows(style, view, cols)
-  if (p?.agents && rows.length > 0) {
+  const gauge = core.renderRows(style, view, cols)
+  let rows: core.Row[] = []
+  if (p?.agents && gauge.length > 0) {
     const a = await read($, agents)
-    // Claude Code's agent panel sits beside the gauge in a terminal only; elsewhere a live agent gets its row here.
-    if (a && a.agents.length > 0) rows.push(...agentBars.agentRows(a.agents, await $.clock.now(), cols, !bandOnly(surface)))
+    // In a terminal Claude Code's agent panel lists a running or idle subagent under the prompt, so it folds into the total line; in the band of the desktop app and the VS Code panel it gets its row here.
+    if (a && a.agents.length > 0) rows = agentBars.agentRows(a.agents, await $.clock.now(), cols === undefined ? undefined : cols - reserve, !bandOnly(surface), false, await rowOpts($, r))
   }
-  return rows
+  return { gauge, agents: rows }
+}
+
+// ---------------------------------------------------------------- the agent block's fold and pane (MC-9459)
+//
+// The layout picked on 9 December 2026: in the band the agent block folds to its
+// total line; a press on that line unfolds the rows, another folds them; a
+// circled arrow beside it opens the agents in a pane, whose own button closes it
+// and shows the rows in the band. The fold is kept from one session to the next
+// (`agentsFolded`, folded unless chosen open), and only the fold press and
+// `/drain agents fold|unfold` write it. The pane's effect on the band is this
+// session's alone (the band draws no agents while the engine lists the pane open, and
+// `agentsView` holds the back button's 'shown'), so opening the pane, its back button, or the
+// surface's own close mark never change the kept choice.
+// Where a surface draws no Button, the commands do the same.
+
+const AGENTS_PANE = 'brain-drain-agents'
+const FOLD_KEY = 'agents-fold'
+const PANE_KEY = 'agents-pane'
+const BACK_KEY = 'agents-back'
+const FOLDED_MARK = '▸ '
+const OPEN_MARK = '▾ '
+/** A circled arrow: the button that opens the pane. */
+const PANE_MARK = '➲'
+/** The space and the arrow after the total line. */
+const PANE_BUTTON_CELLS = 2
+const BACK_TEXT = '↩ back to the band'
+const FOLD_HELP = `In the band above the prompt the agents fold to their total line: press it to show the rows, press again to fold them; the circled arrow ${PANE_MARK} beside it opens them in a pane. Its lanes show who ran when, its list two lines per agent; a switch on the first line changes between them, and the pane opens on the last one used. While the pane is open the band shows no agents. The ${BACK_TEXT} button closes it and shows the rows in the band again. Where the desktop app gives it a small form, that lists the running agents alone; expand it for the rest. /drain agents fold and /drain agents unfold do the same, /drain agents opens the pane, and /drain agents lanes or /drain agents list opens it on that view.`
+
+/** Folded unless the person chose the rows open. */
+function foldedPref(p: DrainPrefs | null): boolean {
+  return p?.agentsFolded !== false
+}
+
+/** Folded while the pane is open, shown after its back button, else as the person chose. */
+function bandFolded(p: DrainPrefs | null, paneOpen: boolean, view: 'shown' | null): boolean {
+  return paneOpen ? true : view === 'shown' ? false : foldedPref(p)
+}
+
+/** The engine's record of the agents' pane; if it cannot be read, taken as closed, so the band never sticks folded. */
+async function paneIsOpen($: $): Promise<boolean> {
+  try {
+    return (await $.ui.panes()).some(x => x.id === AGENTS_PANE && x.isPlaced !== false)
+  } catch {
+    return false
+  }
+}
+
+/** The person's fold choice, from a press or a command: never from a render hook, which may not write. */
+async function setFolded($: $, folded: boolean): Promise<void> {
+  await setPrefs($, { agentsFolded: folded })
+  await update($, agentsView, () => null)
+  $.ui.invalidate('ui.render')
+}
+
+async function setView($: $, view: 'shown' | null): Promise<void> {
+  await update($, agentsView, () => view)
+  $.ui.invalidate('ui.render')
+}
+
+/**
+ * Opens the agents' pane, asked (a press or the command), so a surface places it
+ * at any width. Placed, the band draws no agents, so none is drawn twice.
+ */
+async function openAgentsPane($: $): Promise<{ placed: boolean; reason?: string }> {
+  // The small seat exists on the desktop app; elsewhere the pane opens as if it were not asked for, in the last full view.
+  const opened = await $.ui.open({ id: AGENTS_PANE, title: 'Brain Drain · agents', placement: 'widget' })
+  if (!opened.isPlaced) {
+    // An unplaced pane stays open and asked for, and a surface that attaches later would draw it after the
+    // text list was given (the types' wording, not seen): close it.
+    await $.ui.close({ id: AGENTS_PANE }).catch(() => undefined)
+    return { placed: false, reason: opened.reason }
+  }
+  await setView($, null)
+  return { placed: true }
+}
+
+/** A press on the pane's switch: the view is kept, so the pane opens on the last one used, in later sessions too. */
+async function pickPaneView($: $, view: paneViews.PaneView): Promise<void> {
+  await setPrefs($, { agentsPaneView: view })
+  $.ui.invalidate('ui.render')
+}
+
+/** The pane's button: the pane closes and the band shows the rows again, this session only. */
+async function foldBack($: $): Promise<void> {
+  await $.ui.close({ id: AGENTS_PANE })
+  await setView($, 'shown')
+}
+
+/** What the agent rows measure against and leave out: the window the session's own gauge reads against, its model and effort. */
+async function rowOpts($: $, r: DrainReading | null): Promise<agentBars.RowOpts> {
+  if (!r) return {}
+  const others = core.windowsFor((await read($, modelWindows)) ?? [], r.compaction, await nowS($))
+  const window = core.measuredAgainst(r)?.window ?? r.window
+  return { ...(window !== undefined && window > 0 ? { sessionWindow: window } : {}), modelWindows: others, ...(r.model ? { sessionModel: r.model } : {}), ...(r.effort ? { sessionEffort: r.effort } : {}) }
 }
 
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
-function drawRows(Text: any, rows: core.Row[]) {
+function drawRows(Text: any, rows: core.Row[], prefix?: string) {
   return rows.map((row, i) => (
-    <Text key={i === 0 ? 'gauge' : `row-${i}`} wrap="truncate-end">
-      {row.map(seg => (
-        <Text color={seg.color} dimColor={seg.dim} bold={seg.bold}>
-          {seg.text}
-        </Text>
-      ))}
+    <Text key={prefix ? `${prefix}-${i}` : i === 0 ? 'gauge' : `row-${i}`} wrap="truncate-end">
+      {drawSegs(Text, row)}
+    </Text>
+  ))
+}
+
+// eslint-disable-next-line @typescript-eslint/no-explicit-any
+function drawSegs(Text: any, row: core.Row) {
+  return row.map(seg => (
+    <Text color={seg.color} dimColor={seg.dim} bold={seg.bold}>
+      {seg.text}
     </Text>
   ))
 }

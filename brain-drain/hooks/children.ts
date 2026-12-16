@@ -98,12 +98,24 @@ export function spawnedFromOf(appRecord: unknown, host: string): string | undefi
   return safeHostId(f.sessionId) && f.sessionId !== host ? f.sessionId : undefined
 }
 
-/** A session's transcript id, by the desktop app's record of it (`cliSessionId`), when the record is that session's. */
+/**
+ * A session's transcript id, by the desktop app's record of it, when the record
+ * is that session's: `cliSessionId`, the transcript of its running process. The
+ * app clears that field when the process leaves, so a session between processes
+ * falls back to `lastAssistantCliSessionId`, the transcript its last answer was
+ * written to (on one Mac, 10 December 2026, 41 of 92 records had no
+ * `cliSessionId`, and each of the 41 had this one). That id may be an older
+ * transcript than the parent's next one; the record also carries the parent's
+ * app id, which outlives both, so the parent still finds the child.
+ */
 export function cliSessionOf(appRecord: unknown, host: string): string | undefined {
   if (typeof appRecord !== 'object' || appRecord === null) return undefined
   const r = appRecord as Record<string, unknown>
   if (r.sessionId !== host) return undefined
-  return typeof r.cliSessionId === 'string' && safeId(r.cliSessionId) ? r.cliSessionId : undefined
+  for (const v of [r.cliSessionId, r.lastAssistantCliSessionId]) {
+    if (typeof v === 'string' && safeId(v)) return v
+  }
+  return undefined
 }
 
 /** Whether a record names this session as its parent: by transcript id, or by the desktop app's id when both have one. */

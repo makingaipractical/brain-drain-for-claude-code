@@ -1,10 +1,10 @@
-// Pure logic for the per-subagent token bars (prototype, `/drain agents on`): no `$`, so the tests call it directly.
+// Pure logic for the per-subagent rows (`/drain agents on|off`, on by default): no `$`, so the tests call it directly.
 //
 // A session's subagents write `<transcript dir>/<sessionId>/subagents/agent-<id>.jsonl`
 // (workflow agents one level down, in `workflows/<wf>/`), append-only, beside an
 // `agent-<id>.meta.json` naming the agent. register.tsx reads the new bytes of each
 // file on a timer and feeds them here; the prompt draws from the stored result.
-import { OK, WARN, bar, cellWidth, effortLabel, fmtTokens, plain, shortModel } from './core.ts'
+import { BAD, CONTEXT_DANGER, CONTEXT_WARN, OK, WARN, bareModel, cellWidth, effortLabel, fmtTokens, plain, shortModel } from './core.ts'
 import { fmtRun } from './children.ts'
 import type { Row, Seg } from './core.ts'
 import type { DrainAgent } from '../types'
@@ -15,8 +15,8 @@ export const MAX_ROWS = 5
 /** `/drain agents` lists this many, retired rows among them. */
 export const LIST_ROWS = 20
 /**
- * A row that is not running stays this long after its transcript's last write,
- * then retires, so agents that are not working do not fill the block in a long
+ * A row that is not running stays this long after its transcript's last write
+ * (a started process: after the mod saw it end, when that is later), then retires, so agents that are not working do not fill the block in a long
  * session. A done one goes after a minute. Every other goes after five: a
  * failed or stopped one, since it may want a look; an idle one, which
  * waits between turns until a message wakes it and can wait all session; and
@@ -34,7 +34,8 @@ export function retired(a: DrainAgent, nowMs: number): boolean {
   const w = activity(a, nowMs)
   // A `no transcript` row is a warning, made only for its first hour (children.UNSEEN_ROW_MS): it keeps that hour.
   if (w === 'running' || w === 'no transcript') return false
-  return nowMs - a.mtimeMs > (w === 'done' ? DONE_KEEPS_MS : QUIET_KEEPS_MS)
+  // A started process seen to end counts from that moment: its transcript's last write can be long before it (an idle session closed later).
+  return nowMs - Math.max(a.mtimeMs, a.endedMs ?? 0) > (w === 'done' ? DONE_KEEPS_MS : QUIET_KEEPS_MS)
 }
 
 /**
@@ -66,10 +67,18 @@ export type Acc = {
   ended?: boolean
   /** The id of the StructuredOutput call whose result would end the agent. */
   endCall?: string
+  /** The first record's time, epoch milliseconds: where the agent's lane starts. */
+  firstMs?: number
+  /** The largest context any of its responses carried: after a compaction, more than `context`. */
+  peak: number
+  /** The last tool it called. */
+  tool?: string
+  /** The latest response's calls whose results are not written yet. */
+  open: string[]
 }
 
 export function newAcc(): Acc {
-  return { offset: 0, seen: {}, tokens: 0, output: 0, context: 0, requests: 0 }
+  return { offset: 0, seen: {}, tokens: 0, output: 0, context: 0, requests: 0, peak: 0, open: [] }
 }
 
 /** UTF-8 bytes a string takes; the module has no TextEncoder to ask. */
@@ -107,13 +116,24 @@ function userRecord(acc: Acc, message: unknown): void {
 /** A response's block: a StructuredOutput call waits for its result; another call goes on; a turn ended with none is the end. */
 function responseEnding(acc: Acc, message: { content?: unknown; stop_reason?: unknown }): void {
   const calls = blocks(message.content).filter(b => b.type === 'tool_use')
+  for (const b of calls) {
+    if (typeof b.name === 'string') acc.tool = b.name
+    if (typeof b.id === 'string' && !acc.open.includes(b.id)) acc.open.push(b.id)
+  }
   const closing = calls.find(b => b.name === 'StructuredOutput' && typeof b.id === 'string')
   acc.ended = calls.length === 0 && message.stop_reason === 'end_turn'
   acc.endCall = closing ? (closing.id as string) : calls.length > 0 ? undefined : acc.endCall
 }
 
 function take(acc: Acc, line: string): void {
+  if (acc.firstMs === undefined) {
+    // A quote inside a record's text is escaped, so this finds only a field.
+    const at = Date.parse(/"timestamp":"([^"]{10,40})"/.exec(line)?.[1] ?? '')
+    if (Number.isFinite(at)) acc.firstMs = at
+  }
   const usage = line.includes('"usage"')
+  // A tool's result is found by its call's id alone: the record can be large, and is not parsed for this.
+  if (acc.open.length > 0 && line.includes('"type":"user"')) acc.open = acc.open.filter(id => !line.includes(`"tool_use_id":"${id}"`))
   // A user record can change only an ending: parsed only while one is pending or stands.
   if (!usage && (!line.includes('"type":"user"') || (acc.endCall === undefined && !acc.ended))) return
   let row: unknown
@@ -129,7 +149,6 @@ function take(acc: Acc, line: string): void {
   const m = r.message as { id?: unknown; model?: unknown; usage?: Record<string, unknown>; content?: unknown; stop_reason?: unknown }
   const u = m.usage
   if (typeof u !== 'object' || u === null || m.model === '<synthetic>') return
-  responseEnding(acc, m)
   const input = num(u.input_tokens) + num(u.cache_creation_input_tokens) + num(u.cache_read_input_tokens)
   let out = num(u.output_tokens)
   const key = typeof m.id === 'string' ? m.id : typeof r.requestId === 'string' ? r.requestId : typeof r.uuid === 'string' ? r.uuid : undefined
@@ -139,12 +158,18 @@ function take(acc: Acc, line: string): void {
     out = Math.max(out, prev[1])
     acc.tokens -= prev[0] + prev[1]
     acc.output -= prev[1]
-  } else acc.requests++
+  } else {
+    acc.requests++
+    // A new response: a call the one before it left open was cut off.
+    acc.open = []
+  }
+  responseEnding(acc, m)
   if (key !== undefined) acc.seen[key] = [input, out]
   acc.tokens += input + out
   acc.output += out
   // Records come in the order they were written, so the last one seen is the latest response.
   acc.context = input + out
+  acc.peak = Math.max(acc.peak, acc.context)
   if (typeof m.model === 'string') acc.model = m.model
   if (typeof r.effort === 'string') acc.effort = r.effort
 }
@@ -155,16 +180,24 @@ function take(acc: Acc, line: string): void {
  * `cut` says the read was cut short (stdout's cap): a chunk with no newline is
  * then the middle of one huge line, passed over so the file cannot stall on it.
  * A read that starts mid-line skips to the next line.
+ *
+ * `bytes`, when the reader knows it, is the text's length in bytes. Then only
+ * the unfinished line after the last newline is counted, not the whole text:
+ * fed 16 MiB, this function spent 263 of its 267 ms counting on Claude Code
+ * 2.1.341, which runs mod code without a JIT (MC-9961). An unfinished line
+ * holding U+FFFD may be a character the read cut, whose bytes cannot be told
+ * from the text, so the whole is counted then.
  */
-export function feed(acc: Acc, text: string, cut = false): void {
+export function feed(acc: Acc, text: string, cut = false, bytes?: number): void {
   const end = text.lastIndexOf('\n')
   if (end < 0) {
-    if (cut) acc.offset += utf8Bytes(text)
+    if (cut) acc.offset += bytes ?? utf8Bytes(text)
     return
   }
   const midLine = acc.offset > 0 && text[0] !== '{' && text[0] !== '\n'
   let body = text.slice(0, end + 1)
-  acc.offset += utf8Bytes(body)
+  const rest = text.slice(end + 1)
+  acc.offset += bytes !== undefined && !rest.includes('�') ? bytes - utf8Bytes(rest) : utf8Bytes(body)
   if (midLine) body = body.slice(body.indexOf('\n') + 1)
   for (const line of body.split('\n')) if (line) take(acc, line)
 }
@@ -215,7 +248,7 @@ const WORD: Record<string, Activity> = {
  * agent's meta sidecar, which Claude Code rewrites with `finished: true` when an
  * ordinary subagent ends (not in the types, so only a second source); then
  * `running` while the file was written in the last 30 seconds. Until 8 December
- * 2026 that guess read `running?`, a mark nobody could look up (MC-9459); it now
+ * 2026 that guess read `running?`, a mark defined only in one reply of `/drain agents on`, which nobody would look for (MC-9459); it now
  * reads like the engine's word, since a workflow's agent, the one it is mostly
  * for, has its end read from its transcript. Nothing when none of them
  * knows, once the file has been quiet for 30 seconds: a workflow agent inside a
@@ -331,8 +364,53 @@ function fit(label: string, width: number): string {
 }
 
 /** A label cut to `width` characters, not padded. */
-function cut(label: string, width: number): string {
+export function cut(label: string, width: number): string {
   return fit(label, width).trimEnd()
+}
+
+const WORD_BREAKS = ' :_-/.'
+
+/**
+ * Where a label cut at its start begins, given the `p` characters it shares with
+ * another: at the start of the word the difference falls in, and a word earlier
+ * while what is left would fill less than half the room ("part A", not "A").
+ */
+function apartFrom(c: string[], p: number, width: number): number {
+  let start = p
+  // A difference that starts on a break starts its own word; one inside a word takes the whole word.
+  if (!WORD_BREAKS.includes(c[p] ?? ' ')) while (start > 0 && !WORD_BREAKS.includes(c[start - 1]!)) start--
+  while (start > 0 && c.length - start < width / 2) {
+    let s = start - 1
+    while (s > 0 && WORD_BREAKS.includes(c[s - 1]!)) s--
+    while (s > 0 && !WORD_BREAKS.includes(c[s - 1]!)) s--
+    if (c.length - s > width - 1) break
+    start = s
+  }
+  return start
+}
+
+/**
+ * Labels fitted to `width`, with rows that would read alike told apart. Two
+ * names that differ only past the cut ("verify:Crash_Concurrency" and
+ * "verify:Crash_Ordering" at 12 columns both read "verify:Cras…") drop the
+ * start they share instead: "…Concurrency", "…Ordering". Where that still reads
+ * alike, each shows its end. Names that are the same whole stay the same.
+ */
+export function fitApart(labels: string[], width: number): string[] {
+  const out = labels.map(l => fit(l, width))
+  if (width < 2) return out
+  const groups = new Map<string, number[]>()
+  out.forEach((f, i) => groups.set(f, [...(groups.get(f) ?? []), i]))
+  for (const idx of groups.values()) {
+    if (new Set(idx.map(i => labels[i])).size < 2) continue
+    const whole = idx.map(i => [...labels[i]!])
+    let p = 0
+    while (whole.every(c => p < c.length && c[p] === whole[0]![p])) p++
+    let next = whole.map((c, k) => (c.length > p ? fit(`…${c.slice(apartFrom(c, p, width)).join('')}`, width) : out[idx[k]!]!))
+    if (new Set(next).size < next.length) next = whole.map(c => (c.length > width ? `…${c.slice(1 - width).join('')}` : fit(c.join(''), width)))
+    idx.forEach((i, k) => { out[i] = next[k]! })
+  }
+  return out
 }
 
 /**
@@ -345,13 +423,13 @@ export function sizeVerb(w: Activity | undefined): string {
 }
 
 type Level = {
-  cells: number
   out: boolean
+  /** The model and effort, on a row whose agent runs other than the session's (all rows when the session's are not known). */
   model: boolean
   labelMax: number
-  /** The words that say what each figure is: "holds", "wrote", "tokens processed". */
+  /** The words that say what each figure is: "of 400k", "holds", "wrote", "tokens processed". */
   words: boolean
-  /** The total line says how the processed figure counts, and what the bars compare. */
+  /** The total line says how the processed figure counts. */
   explain: boolean
   /** Agents the panel lists, after their count: every one by name and size (at most PANEL_NAMES), the first only, or none. */
   panel: 'all' | 'first' | 'none'
@@ -360,27 +438,30 @@ type Level = {
 }
 /** The label column's width when it carries descriptions. */
 const DETAIL_MAX = 34
+/**
+ * From the widest to the narrowest; the first whose every row fits is drawn. The
+ * name gets the room first (titles were capped at 18 cells beside a bar of ten
+ * blocks and a repeated model, and could not be read), then the explanations go, then the figures.
+ */
 const LEVELS: Level[] = [
-  { cells: 10, out: true, model: true, labelMax: 18, words: true, explain: true, panel: 'all', detail: true },
-  { cells: 10, out: true, model: true, labelMax: 18, words: true, explain: false, panel: 'all', detail: true },
-  { cells: 10, out: true, model: true, labelMax: 18, words: true, explain: false, panel: 'all', detail: false },
-  { cells: 10, out: true, model: true, labelMax: 18, words: true, explain: false, panel: 'first', detail: false },
-  { cells: 10, out: false, model: true, labelMax: 18, words: true, explain: false, panel: 'first', detail: false },
-  { cells: 10, out: false, model: false, labelMax: 18, words: true, explain: false, panel: 'first', detail: false },
-  { cells: 5, out: false, model: false, labelMax: 12, words: false, explain: false, panel: 'none', detail: false },
+  { out: true, model: true, labelMax: 48, words: true, explain: true, panel: 'all', detail: true },
+  { out: true, model: true, labelMax: 48, words: true, explain: false, panel: 'all', detail: true },
+  { out: true, model: true, labelMax: 48, words: true, explain: false, panel: 'all', detail: false },
+  { out: true, model: true, labelMax: 40, words: true, explain: false, panel: 'first', detail: false },
+  { out: true, model: false, labelMax: 40, words: true, explain: false, panel: 'first', detail: false },
+  { out: false, model: false, labelMax: 32, words: true, explain: false, panel: 'first', detail: false },
+  { out: false, model: false, labelMax: 24, words: true, explain: false, panel: 'first', detail: false },
+  { out: false, model: false, labelMax: 18, words: false, explain: false, panel: 'none', detail: false },
+  { out: false, model: false, labelMax: 12, words: false, explain: false, panel: 'none', detail: false },
 ]
 const PANEL_NAMES = 3
+/** A name on the total line, beside the panel that lists the agent in full, keeps the old cap: the line holds up to three. */
+const PANEL_LABEL_MAX = 18
 
 /** An agent's context now; a row stored before the field existed reads 0 until the next refresh. */
 const ctx = (a: DrainAgent): number => a.context ?? 0
 
-/**
- * A row's figures, or a dash before its first response has ended: a transcript
- * gets its first usage record only then. Only a running process the session
- * started is listed that early (seen live on 6 November: a `claude -p` that
- * answered in one long response showed nowhere until it ended).
- */
-const sizeText = (a: DrainAgent): string => (a.requests === 0 ? '–' : fmtTokens(ctx(a)))
+/** All an agent wrote, or a dash before its first response has ended (a transcript gets its first usage record only then). */
 const wroteText = (a: DrainAgent): string => (a.requests === 0 ? '–' : fmtTokens(a.output))
 
 /**
@@ -390,13 +471,49 @@ const wroteText = (a: DrainAgent): string => (a.requests === 0 ? '–' : fmtToke
 function panelText(list: DrainAgent[], lv: Level, nowMs: number): string {
   const named = lv.panel === 'all' ? list.slice(0, PANEL_NAMES) : list.slice(0, 1)
   const one = (a: DrainAgent, i: number) => {
-    const label = i > 0 && named[i - 1]!.label === a.label ? '' : `${cut(a.label, lv.labelMax)} `
+    const label = i > 0 && named[i - 1]!.label === a.label ? '' : `${cut(a.label, Math.min(lv.labelMax, PANEL_LABEL_MAX))} `
     // Before its first request ends an agent has no size yet: its name alone, or '–' after a repeated one.
     if (a.requests === 0) return label.trimEnd() || '–'
     return `${label}${i === 0 ? `${sizeVerb(activity(a, nowMs))} ` : ''}${fmtTokens(ctx(a))}`
   }
   const rest = list.length - named.length
   return [...named.map(one), ...(rest > 0 ? [`+${rest}`] : [])].join(', ')
+}
+
+/** What the rows know of the session they sit under, to measure and to leave out what repeats. */
+export type RowOpts = {
+  /** The window the session's own gauge measures against: its compaction point or window where that is smaller than the model's, else the model's. */
+  sessionWindow?: number
+  /** Other models' windows, by bare id, as sessions on them last read them here (`windowsFor`). */
+  modelWindows?: Record<string, number>
+  sessionModel?: string
+  sessionEffort?: string
+}
+/**
+ * The window an agent's context is measured against. A Claude Code process the
+ * session started has its own, read from the gauge file its own mod writes
+ * (`window`), and nothing is guessed for one without it. A subagent runs inside
+ * this session's process, under its compaction settings, so it takes the
+ * session's window when it runs the session's model; on another model, the window a
+ * session on that model last read on this machine, settled the same way (MC-10564);
+ * with none read, its size stays in tokens. Assumed, not read: no list or file of the
+ * engine's (2.1.346) gives a subagent's window.
+ */
+export function windowOf(a: DrainAgent, o: RowOpts = {}): number | undefined {
+  if (a.window !== undefined && a.window > 0) return a.window
+  const own = bareModel(a.model)
+  if (a.process || !own) return undefined
+  const w = own === bareModel(o.sessionModel) ? o.sessionWindow : o.modelWindows?.[own]
+  return w !== undefined && w > 0 ? w : undefined
+}
+/** The share of its window an agent's context takes, rounded; undefined with no window or no figure yet. */
+export function pctOf(a: DrainAgent, o: RowOpts = {}): number | undefined {
+  const w = windowOf(a, o)
+  return w === undefined || a.requests === 0 ? undefined : Math.round((ctx(a) / w) * 100)
+}
+/** A share's colour, the gauge's thresholds: plain while fine, the warning and danger colours above. */
+export function pctColor(pct: number): string | undefined {
+  return pct >= CONTEXT_DANGER ? BAD : pct >= CONTEXT_WARN ? WARN : undefined
 }
 
 /**
@@ -408,16 +525,20 @@ function panelText(list: DrainAgent[], lv: Level, nowMs: number): string {
  * while (`retired`): it is counted on the total line, not drawn, so a session
  * whose agents all ended long ago shows the total line alone. An agent the panel lists gets no
  * row: its name and size go on the total line beside its state's count. `all`
- * is the list `/drain agents` prints: nothing retired, up to LIST_ROWS.
+ * is the list `/drain agents` gives: nothing retired, up to LIST_ROWS.
  *
- * A row's size is the agent's context, its latest request's input + cache write +
- * cache read + output (close to the figure Claude Code reports when the agent
- * finishes, 0.5 to 0.9% under it on 28 October); "wrote" is all its output. The
+ * A row's figure is the share of its own window its context takes, "34% of 400k"
+ * (`pctOf`); where no window is known, the context in tokens, "holds 134k". The
+ * context is the agent's latest request's input + cache write + cache read +
+ * output (close to the figure Claude Code reports when the agent finishes, 0.5 to
+ * 0.9% under it on 28 October); "wrote" is all its output. Until 9 December 2026
+ * a bar of ten blocks compared the rows with the largest, which is no ceiling:
+ * three agents of 134k, 140k and 145k drew 9, 10 and 10 of 10 (MC-9459). The
  * total line's processed figure sums every request, so each re-read counts again.
- * The bar compares the rows' sizes, so with a single row there is none: alone, it
- * would only ever look full. Empty when the session has no agents.
+ * The model shows only on a row whose agent runs other than the session (`o`).
+ * Empty when the session has no agents.
  */
-export function agentRows(agents: DrainAgent[], nowMs: number, cols?: number, panelBeside = true, all = false): Row[] {
+export function agentRows(agents: DrainAgent[], nowMs: number, cols?: number, panelBeside = true, all = false, o: RowOpts = {}): Row[] {
   if (agents.length === 0) return []
   const folded = agents.filter(a => inPanel(a, nowMs, panelBeside)).sort((a, b) => ctx(b) - ctx(a))
   const own = agents.filter(a => !inPanel(a, nowMs, panelBeside))
@@ -433,13 +554,12 @@ export function agentRows(agents: DrainAgent[], nowMs: number, cols?: number, pa
     if (shown.length < (all ? LIST_ROWS : MAX_ROWS)) shown.push(a)
     else more++
   }
-  const withBar = shown.length >= 2
-  const max = Math.max(1, ...shown.map(ctx))
   const total = agents.reduce((n, a) => n + a.tokens, 0)
   const output = agents.reduce((n, a) => n + a.output, 0)
   // While no row has a figure yet (a process before its first answer ends), the sums are unknown, not zero.
   const known = agents.some(a => a.requests > 0)
   const counts = stateParts(agents, nowMs)
+  const sessionTag = o.sessionModel === undefined ? undefined : modelTag(o.sessionModel, o.sessionEffort)
 
   const seen = new Set<string>()
   const shared = new Set<string>()
@@ -449,24 +569,27 @@ export function agentRows(agents: DrainAgent[], nowMs: number, cols?: number, pa
     const labels = shown.map(a => rowLabel(a, shared, lv))
     const labelCap = lv.detail && shared.size > 0 ? Math.max(lv.labelMax, DETAIL_MAX) : lv.labelMax
     const width = Math.min(labelCap, Math.max(0, ...labels.map(l => [...l].length)))
-    const tokW = Math.max(0, ...shown.map(a => sizeText(a).length))
+    const sizes = shown.map(a => figure(a, activity(a, nowMs), lv, o))
+    const sizeW = Math.max(0, ...sizes.map(f => f.text.length))
     const outW = Math.max(0, ...shown.map(a => wroteText(a).length))
+    const fitted = fitApart(labels, width)
     const rows: Row[] = shown.map((a, i) => {
       const act = activity(a, nowMs)
-      const row: Row = [{ text: `  ${fit(labels[i]!, width)} `, dim: true }]
+      const row: Row = [{ text: `  ${fitted[i]!} `, dim: true }]
       const done = act === 'done'
-      const cells = bar(ctx(a) / max, lv.cells, act === 'running' ? RUNNING_COLOR : undefined)
-      if (withBar) row.push(...(done ? cells.map(c => ({ ...c, dim: true })) : cells), { text: ' ' })
-      if (lv.words) row.push({ text: `${sizeVerb(act).padEnd(5)} `, dim: true })
-      row.push(done ? { text: sizeText(a).padStart(tokW), dim: true } : { text: sizeText(a).padStart(tokW) })
+      const f = sizes[i]!
+      const pad = ' '.repeat(sizeW - f.text.length)
+      // A share right-aligns on its % sign; a size in tokens keeps its word in front.
+      row.push(f.pct ? { text: pad } : { text: '' }, { text: f.text, ...(done ? { dim: true } : f.color ? { color: f.color } : {}) }, f.pct ? { text: '' } : { text: pad })
       if (lv.out) row.push({ text: `  wrote ${wroteText(a).padEnd(outW)}`, dim: true })
-      const model = shortModel(a.model)
-      const effort = effortLabel(a.effort)
-      if (lv.model && model) row.push({ text: `  ${effort ? `${model}·${effort}` : model}`, dim: true })
+      const tag = modelTag(a.model, a.effort)
+      if (lv.model && tag && tag !== sessionTag) row.push({ text: `  ${tag}`, dim: true })
       if (act) row.push({ text: '  ' }, wordSeg(act, act))
       // A process the session started says how long it ran (MC-7061).
       if (a.runS !== undefined) row.push({ text: ` ${fmtRun(a.runS)}`, dim: true })
-      return row
+      // A figure that ends the row leaves no padding after it.
+      while (row.length > 1 && row[row.length - 1]!.text.trim() === '') row.pop()
+      return row.filter(seg => seg.text !== '')
     })
     // A running or failed count takes its row word's colour or weight; the rest of the line stays faint.
     const sum: Seg[] = [{ text: '  ', dim: true }]
@@ -479,7 +602,6 @@ export function agentRows(agents: DrainAgent[], nowMs: number, cols?: number, pa
     sum.push({ text: ` · ${known ? fmtTokens(total) : '–'} ${lv.words ? 'tokens processed' : 'processed'}${lv.explain ? ', each re-read counted' : ''}`, dim: true })
     if (lv.out) sum.push({ text: ` · ${known ? fmtTokens(output) : '–'} written`, dim: true })
     if (more > 0) sum.push({ text: ` · +${more} more`, dim: true })
-    if (withBar && lv.explain) sum.push({ text: ' · bars against the largest', dim: true })
     rows.push(sum)
     return rows
   }
@@ -490,8 +612,27 @@ export function agentRows(agents: DrainAgent[], nowMs: number, cols?: number, pa
   return build(LEVELS[LEVELS.length - 1]!)
 }
 
+/** "opus·high": the short model and its effort, or undefined with no model. */
+export function modelTag(model: string | undefined, effort: string | undefined): string | undefined {
+  const m = shortModel(model)
+  if (!m) return undefined
+  const e = effortLabel(effort)
+  return e ? `${m}·${e}` : m
+}
+
+/** A row's figure: its share of its window ("34% of 400k"), else its size ("holds 134k"), else a dash before its first response. */
+function figure(a: DrainAgent, act: Activity | undefined, lv: Level, o: RowOpts): { text: string; pct: boolean; color?: string } {
+  if (a.requests === 0) return { text: lv.words ? `${sizeVerb(act)} –` : '–', pct: false }
+  const pct = pctOf(a, o)
+  if (pct !== undefined) {
+    const color = pctColor(pct)
+    return { text: lv.words ? `${pct}% of ${fmtTokens(windowOf(a, o)!)}` : `${pct}%`, pct: true, ...(color ? { color } : {}) }
+  }
+  return { text: lv.words ? `${sizeVerb(act)} ${fmtTokens(ctx(a))}` : fmtTokens(ctx(a)), pct: false }
+}
+
 /** Every agent as plain text, for `/drain agents`: the rows that retired from the block are listed here. */
-export function agentText(agents: DrainAgent[], nowMs: number): string {
+export function agentText(agents: DrainAgent[], nowMs: number, o: RowOpts = {}): string {
   if (agents.length === 0) return 'No subagents in this session yet.'
-  return agentRows(agents, nowMs, undefined, true, true).map(plain).join('\n')
+  return agentRows(agents, nowMs, undefined, true, true, o).map(plain).join('\n')
 }

@@ -36,6 +36,13 @@ export type DrainReading = {
  */
 export type DrainCompaction = { window: number; threshold?: number; source: string; pctOverride?: number }
 
+/**
+ * The window a session on one model was measured against, kept in `$.store` for every
+ * session's agent rows (MC-10564): `window` as the gauge takes it, `compaction` and `full`
+ * the compaction window and the model's own, and how it was settled. `at` is epoch seconds.
+ */
+export type DrainModelWindow = { model: string; window: number; compaction: number; full: number; source: string; pctOverride?: number; at: number }
+
 export type DrainPlace = 'below' | 'above'
 
 export type DrainPrefs = {
@@ -47,6 +54,10 @@ export type DrainPrefs = {
   agents: boolean
   /** Set once the user has run `/drain agents on|off`: only then does a stored `agents` count, so a default reaches everyone who never chose. */
   agentsChosen?: boolean
+  /** The band's agent block folded to its total line: a press on that line, or `/drain agents fold|unfold`, switches it. Folded unless this is false. */
+  agentsFolded?: boolean
+  /** The agents' pane's full view last pressed; lanes until one is. */
+  agentsPaneView?: 'lanes' | 'list'
   /** The self-notice: a facts-only note to the main session's model when a threshold is crossed. On for the context stages unless turned off; stored with only the fields the user set. */
   notify: DrainNotify
 }
@@ -84,6 +95,16 @@ export type DrainAgent = {
   output: number
   /** The latest response's input + cache write + cache read + output: the agent's context now. Absent on a row stored before 0.3.0. */
   context?: number
+  /** The largest context any of its responses carried. */
+  peak?: number
+  /** When it started, epoch milliseconds: its transcript's first record, or a started process's own record. */
+  firstMs?: number
+  /** The last tool it called. */
+  tool?: string
+  /** That tool's call, or another of the same response, still waits for its result. */
+  inTool?: boolean
+  /** The label is a name the agent was given, not its type: the pane then shows it rather than the description. */
+  named?: boolean
   requests: number
   model?: string
   effort?: string
@@ -99,8 +120,12 @@ export type DrainAgent = {
   foreground?: boolean
   /** A Claude Code process this session started (MC-7061), read from the record its own mod wrote. */
   process?: boolean
-  /** A process's run time so far, or until its transcript's last write once it ended, in seconds. */
+  /** A process's run time so far, or once it ended, until the mod saw it end (else its transcript's last write), in seconds. */
   runS?: number
+  /** When this session saw a started process end, epoch milliseconds: its row's time to leave counts from then, not from its transcript's last write. */
+  endedMs?: number
+  /** The window a process's context is measured against, from the gauge file its own mod writes: its compaction point or window where smaller than the model's, else the model's. */
+  window?: number
 }
 
 export type DrainAgents = { dir: string; agents: DrainAgent[] }
@@ -153,6 +178,10 @@ declare module 'claude-code' {
       turns: string[] | null
       meta: DrainMeta | null
       agents: DrainAgents | null
+      /** This session's band apart from the kept fold choice: 'shown' after the agents' pane's back button; null, the kept choice. */
+      agentsView: 'shown' | null
+      /** The windows sessions on this machine read, one per model and way of settling it (MC-10564). */
+      modelWindows: DrainModelWindow[] | null
     }
   }
 }

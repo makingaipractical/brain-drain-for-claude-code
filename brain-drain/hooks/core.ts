@@ -1,5 +1,5 @@
 // Pure logic: no `$`, so the tests call it directly. register.tsx wires it to events.
-import type { DrainCompaction, DrainLimit, DrainMiss, DrainReading, DrainStyle } from '../types'
+import type { DrainCompaction, DrainLimit, DrainMiss, DrainModelWindow, DrainReading, DrainStyle } from '../types'
 
 export const STYLES: readonly DrainStyle[] = ['minimal', 'bars', 'gauge', 'compact', 'line', 'off']
 export const BAND_STYLES: readonly DrainStyle[] = ['minimal', 'bars', 'gauge', 'compact']
@@ -108,6 +108,56 @@ export function measuredAgainst(r: Pick<DrainReading, 'compaction' | 'window'>):
     if (p !== undefined && threshold !== undefined && p > 0 && p < threshold) return { window: p, point: true }
   }
   return r.window !== undefined && r.window > 0 && c.window < r.window ? { window: c.window, point: false } : undefined
+}
+
+// ---------------------------------------------------------------- other models' windows (MC-10564)
+
+/** A model id without the engine's bracketed suffix (`[1m]`), so a transcript's id and the session's compare. */
+export const bareModel = (m: string | undefined): string | undefined => m?.replace(/\[[^\]]*\]$/, '')
+
+/** The `$.store` key of the kept windows, a record by `modelWindowKey`. */
+export const MODEL_WINDOWS_KEY = 'modelWindows'
+/** Anthropic moves the windows; a reading older than this says nothing. */
+export const MODEL_WINDOW_MAX_AGE_S = 14 * 86400
+// The user's own setting reaches every model alike, capped at the model's window; every other source is settled per model.
+const SET_BY_USER: ReadonlySet<string> = new Set(['env', 'settings'])
+
+/** What a session on `model` just read, to keep for agents on that model in other sessions; nothing without a compaction window. */
+export function modelWindow(model: string | undefined, r: Pick<DrainReading, 'compaction' | 'window'>, nowS: number): DrainModelWindow | undefined {
+  const bare = bareModel(model)
+  const c = r.compaction
+  if (!bare || !c || r.window === undefined || r.window <= 0) return undefined
+  return {
+    model: bare, window: measuredAgainst(r)?.window ?? r.window, compaction: c.window, full: r.window, source: c.source,
+    ...(c.pctOverride !== undefined ? { pctOverride: c.pctOverride } : {}), at: Math.floor(nowS),
+  }
+}
+
+/** One record per model and way its window was settled, so a session with a setting of its own never overwrites the default's. */
+export const modelWindowKey = (w: DrainModelWindow): string => `${w.source}${w.pctOverride === undefined ? '' : `@${w.pctOverride}`}:${w.model}`
+
+/** A stored value as a record, or nothing when it is not one. */
+export function asModelWindow(v: unknown): DrainModelWindow | undefined {
+  if (typeof v !== 'object' || v === null) return undefined
+  const w = v as Record<string, unknown>
+  const count = (k: string) => typeof w[k] === 'number' && Number.isFinite(w[k]) && (w[k] as number) > 0
+  return typeof w.model === 'string' && typeof w.source === 'string' && ['window', 'compaction', 'full', 'at'].every(count) ? (v as DrainModelWindow) : undefined
+}
+
+/**
+ * The windows that hold for agents of a session compacting by `c`: those read by a session
+ * whose window was settled the same way. Where the user set it, the record must also be what
+ * that setting gives the model, so one from before the setting changed is left out.
+ */
+export function windowsFor(kept: readonly DrainModelWindow[], c: DrainCompaction | undefined, nowS: number): Record<string, number> {
+  const out: Record<string, number> = {}
+  if (!c) return out
+  for (const w of kept) {
+    if (w.source !== c.source || w.pctOverride !== c.pctOverride || nowS - w.at > MODEL_WINDOW_MAX_AGE_S) continue
+    if (SET_BY_USER.has(c.source) && w.compaction !== Math.min(c.window, w.full)) continue
+    out[w.model] = w.window
+  }
+  return out
 }
 
 /** The context's tokens: the main figure's, or before the first response of a process the model figure scaled. */
@@ -958,6 +1008,19 @@ export function readingFromFile(file: unknown, fallbackTtl: number, fallbackSour
   return r
 }
 
+/**
+ * The window a session's gauge file says its context is measured against: the
+ * compaction point or window where smaller than the model's, else the model's
+ * (measuredAgainst). Any writer's file: the bridge's carries no compaction, so
+ * its model window is used. Undefined when the file names no window.
+ */
+export function windowFromFile(f: Record<string, unknown>): number | undefined {
+  const r = readingFromFile({ ...f, writer: 'mod' }, 300, 'default')
+  if (!r) return undefined
+  const w = measuredAgainst(r)?.window ?? r.window
+  return w !== undefined && w > 0 ? w : undefined
+}
+
 export function limitsFrom(list: readonly { kind: string; percentUsed: number; resetsAt?: string }[]): DrainLimit[] {
   return list.map(l => {
     const t = l.resetsAt ? Date.parse(l.resetsAt) : NaN
@@ -973,8 +1036,10 @@ export const HELP = [
   '/drain place below|above  draw under the prompt (default) or in the band above it',
   '/drain warn <seconds>  how long before expiry the alert fires (default 60, 0 turns it off)',
   '/drain sound on|off   play a short chime with the alert (off by default)',
-  '/drain agents on|off  one row per subagent or started session under the gauge, its context (on by default)',
-  '/drain agents         the subagent rows as text',
+  '/drain agents on|off  one row per subagent or started session under the gauge, its share of its window (on by default)',
+  '/drain agents fold|unfold  in the band, the agents folded to their total line (the default) or every row shown',
+  '/drain agents         the agents in a pane (as text where no pane can open)',
+  '/drain agents lanes|list  the pane on that view: who ran when, or two lines per agent',
   '/drain notify on|off  self-notice: a line of facts and what to do, to the model when a threshold is crossed (asked at setup; default on: context 300k 340k)',
   '/drain notify         the self-notice settings and the note as it would read now',
   '/drain notify context 30 50 | context 300k 340k | 5h 80 95 | week on|off | margin 5   thresholds (each list replaces the last; off clears)',
